@@ -1,0 +1,354 @@
+const std = @import("std");
+const engine = @import("engine.zig");
+const doc_mod = @import("doc.zig");
+const Engine = engine.Engine;
+const testing = std.testing;
+
+fn run(arena: std.mem.Allocator, program: []const u8, input: []const u8) ![]const u8 {
+    var e: Engine = .{ .a = arena };
+    return e.runText(program, input) catch |err| {
+        if (err == error.Fail) std.debug.print("sedn: {s}\n  program: {s}\n", .{ e.msg, program });
+        return err;
+    };
+}
+
+fn quiet(arena: std.mem.Allocator, program: []const u8, input: []const u8) ?[]const u8 {
+    var e: Engine = .{ .a = arena };
+    return e.runText(program, input) catch null;
+}
+
+/// program on input gives want, and want is still EDN.
+fn t(program: []const u8, input: []const u8, want: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const got = try run(arena.allocator(), program, input);
+    try testing.expectEqualStrings(want, got);
+    if (doc_mod.describe(arena.allocator(), got, false)) |why| {
+        std.debug.print("output does not parse: {s}\n{s}\n", .{ why, got });
+        return error.OutputDoesNotParse;
+    }
+}
+
+fn fails(program: []const u8, input: []const u8, part: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var e: Engine = .{ .a = arena.allocator() };
+    if (e.runText(program, input)) |got| {
+        std.debug.print("expected a failure, got: {s}\n", .{got});
+        return error.ExpectedFailure;
+    } else |err| {
+        try testing.expectEqual(error.Fail, err);
+        if (std.mem.find(u8, e.msg, part) == null) {
+            std.debug.print("message {s} lacks {s}\n", .{ e.msg, part });
+            return error.WrongMessage;
+        }
+    }
+}
+
+test "assoc-in replaces a value and leaves the rest byte for byte" {
+    try t("(assoc-in [:a] 9)", "{:a 1 :b 2}", "{:a 9 :b 2}");
+    try t("(assoc-in [:b :c] [1 2])",
+        \\;; header
+        \\{:a   1 ; one
+        \\ :b {:c nil,
+        \\     :d "x"}} ; tail
+        \\
+    ,
+        \\;; header
+        \\{:a   1 ; one
+        \\ :b {:c [1 2],
+        \\     :d "x"}} ; tail
+        \\
+    );
+}
+
+test "assoc-in creates the maps a path needs" {
+    try t("(assoc-in [:a :b :c] 1)", "{}", "{:a {:b {:c 1}}}");
+    try t("(assoc-in [:a :b] 1)", "{:a nil}", "{:a {:b 1}}");
+    try t("(assoc-in [:a :b] 1)", "", "{:a {:b 1}}\n");
+    try t("(assoc-in [:a] 1)", "; only a comment", "; only a comment\n{:a 1}\n");
+    try t("(assoc-in [:x] 1)", "{:a 1}", "{:a 1 :x 1}");
+}
+
+test "a new entry follows the layout of the entries beside it" {
+    try t("(assoc-in [:c] 3)", "{:a 1\n :b 2}", "{:a 1\n :b 2\n :c 3}");
+    try t("(assoc-in [:c] 3)", "{\n  :a 1\n  :b 2\n}\n", "{\n  :a 1\n  :b 2\n  :c 3\n}\n");
+    try t("(assoc-in [:c] 3)", "{:a 1, :b 2}", "{:a 1, :b 2, :c 3}");
+    try t("(assoc-in [:m :c] 3)", "{:m {:a 1\n     :b 2}}", "{:m {:a 1\n     :b 2\n     :c 3}}");
+    try t("(assoc-in [:b] 2)", "{:a 1\n}", "{:a 1\n :b 2\n}");
+    try t("(assoc-in [:b] 2)", "\t{:a 1\n\t}", "\t{:a 1\n\t :b 2\n\t}");
+    try t("(update-in [:v] conj 3)", "{:v [1\n     2]}", "{:v [1\n     2\n     3]}");
+    // A lone entry that runs over several lines puts the next one on its own line.
+    try t("(update-in [:hooks] conj {:id :b})", "{:hooks [{:id :a\n          :n 1}]}", "{:hooks [{:id :a\n          :n 1}\n         {:id :b}]}");
+    try t("(assoc-in [:b] 2)", "{:a [1\n     2]}", "{:a [1\n     2]\n :b 2}");
+    try t("(update-in [:hooks] conj {:id :b})", "{:hooks [{:id :a :n 1}]}", "{:hooks [{:id :a :n 1} {:id :b}]}");
+}
+
+test "a new entry goes after the comment that ends the last one" {
+    try t("(assoc-in [:b] 2)", "{:a 1 ; one\n}", "{:a 1 ; one\n :b 2\n}");
+    try t("(conj 3)", "[1 2 ; two\n]", "[1 2 ; two\n 3\n]");
+    try t("(conj 1)", "[;; nothing yet\n]", "[;; nothing yet\n1]");
+    try t("(assoc-in [:b] 2)", "{:a 1\n ;; :old 0\n }", "{:a 1\n ;; :old 0\n :b 2\n }");
+}
+
+test "dissoc-in removes an entry and closes the gap" {
+    try t("(dissoc-in [:b])", "{:a 1 :b 2 :c 3}", "{:a 1 :c 3}");
+    try t("(dissoc-in [:a])", "{:a 1 :b 2 :c 3}", "{:b 2 :c 3}");
+    try t("(dissoc-in [:c])", "{:a 1 :b 2 :c 3}", "{:a 1 :b 2}");
+    try t("(dissoc-in [:a])", "{:a 1}", "{}");
+    try t("(dissoc-in [:b])", "{:a 1\n :b 2\n :c 3}", "{:a 1\n :c 3}");
+    try t("(dissoc-in [:a])", "{:a 1\n :b 2\n :c 3}", "{:b 2\n :c 3}");
+    try t("(dissoc-in [:c])", "{:a 1\n :b 2\n :c 3}", "{:a 1\n :b 2}");
+    try t("(dissoc-in [:b])", "{\n  :a 1\n  :b 2\n}\n", "{\n  :a 1\n}\n");
+    try t("(dissoc-in [:a])", "{\n  :a 1\n  :b 2\n}\n", "{\n  :b 2\n}\n");
+    try t("(dissoc-in [:zz])", "{:a 1}", "{:a 1}");
+    try t("(dissoc-in [:a :zz])", "{:a 1}", "{:a 1}");
+    try t("(dissoc-in [:a :b])", "{:a {:b 1 :c 2}}", "{:a {:c 2}}");
+    try t("(dissoc-in [1])", "[:a:b:c]", "[:a :c]");
+}
+
+test "dissoc-in keeps comments, except the one ending the removed line" {
+    try t("(dissoc-in [:b])", "{:a 1 ; one\n :b 2 ; two\n :c 3}", "{:a 1 ; one\n :c 3}");
+    try t("(dissoc-in [:b])", "{:a 1 ; one\n :b 2}", "{:a 1 ; one\n}");
+    try t("(dissoc-in [:b])", "{:a 1\n ;; about b\n :b 2\n :c 3}", "{:a 1\n ;; about b\n :c 3}");
+    try t("(dissoc-in [:a])", "{:a 1 ; one\n :b 2}", "{:b 2}");
+    try t("(dissoc-in [1])", "[1 2 ; pair\n 3]", "[1 ; pair\n 3]");
+}
+
+test "vectors: index, negative index, append at the end" {
+    try t("(assoc-in [1] :x)", "[1 2 3]", "[1 :x 3]");
+    try t("(assoc-in [-1] :x)", "[1 2 3]", "[1 2 :x]");
+    try t("(assoc-in [3] :x)", "[1 2 3]", "[1 2 3 :x]");
+    try t("(dissoc-in [0])", "[1 2 3]", "[2 3]");
+    try t("(dissoc-in [9])", "[1 2 3]", "[1 2 3]");
+    try fails("(assoc-in [5] :x)", "[1 2 3]", "out of range");
+    try fails("(assoc-in [:k] :x)", "[1 2 3]", "not an index");
+}
+
+test "selectors: a map picks matching elements, * picks all" {
+    const hooks = "{:hooks [{:id :a :n 1} {:id :b :n 2} {:id :c :n 1}]}";
+    try t("(assoc-in [:hooks {:id :b} :n] 9)", hooks, "{:hooks [{:id :a :n 1} {:id :b :n 9} {:id :c :n 1}]}");
+    try t("(dissoc-in [:hooks {:n 1}])", hooks, "{:hooks [{:id :b :n 2}]}");
+    try t("(update-in [:hooks * :n] inc)", hooks, "{:hooks [{:id :a :n 2} {:id :b :n 3} {:id :c :n 2}]}");
+    try t("(dissoc-in [:hooks * :n])", hooks, "{:hooks [{:id :a} {:id :b} {:id :c}]}");
+    try t("(get-in [:hooks {:n 1} :id])", hooks, ":a\n:c\n");
+    try t("(get-in [:hooks * :id])", hooks, ":a\n:b\n:c\n");
+    try t("(assoc-in [* :x] 0)", "{:a {} :b {:x 1}}", "{:a {:x 0} :b {:x 0}}");
+    try t("(get-in [{:a 1}])", "{{:a 1} :found}", ":found\n");
+}
+
+test "keys are compared as written, whatever their kind" {
+    try t("(get-in [[setup \"x\"] :in])", "{[setup \"x\"] {:in :all}}", ":all\n");
+    try t("(get-in [\"k\"])", "{\"k\" 1}", "1\n");
+    try t("(get-in [sym])", "{sym 1}", "1\n");
+    try t("(get-in [7])", "{7 :seven}", ":seven\n");
+    try t("(get-in [{:b 2 :a 1}])", "{{:a 1, :b 2} :found}", ":found\n");
+    try t("(get-in [#{2 1}])", "{#{1 2} :found}", ":found\n");
+    try t("(get-in [:a])", "{:a 1 :a 2}", "1\n");
+}
+
+test "get-in narrows, and ops after it work on what it selected" {
+    try t("(get-in [:a :b])", "{:a {:b [1 2]}}", "[1 2]\n");
+    try t("(get-in [:a]) (keys)", "{:a {:b 1 :c 2}}", "[:b :c]\n");
+    try t("(get-in [:a]) (count)", "{:a {:b 1 :c 2}}", "2\n");
+    try t("(get-in [:v]) (last)", "{:v [1 2 3]}", "3\n");
+    try t("(get-in [:zz])", "{:a 1}", "");
+    try t("(get-in [])", "1 2", "1\n2\n");
+    try t("(get-in [:a]) (assoc :x 1)", "{:a {}}", "{:x 1}\n");
+}
+
+test "the program runs on every top-level form" {
+    try t("(assoc :x 1)", "{:a 1}\n{:b 2}\n", "{:a 1 :x 1}\n{:b 2 :x 1}\n");
+    try t("(get-in [:a])", "{:a 1} {:a 2} {:b 3}", "1\n2\n");
+}
+
+test "update-in functions" {
+    try t("(update-in [:n] inc)", "{:n 41}", "{:n 42}");
+    try t("(update-in [:n] dec)", "{:n 0}", "{:n -1}");
+    try t("(update-in [:n] + 10 5)", "{:n 1}", "{:n 16}");
+    try t("(update-in [:n] * 2)", "{:n 1.5}", "{:n 3.0}");
+    try t("(update-in [:n] - 1)", "{:n 0.5}", "{:n -0.5}");
+    try t("(update-in [:v] conj 4 5)", "{:v [1 2 3]}", "{:v [1 2 3 4 5]}");
+    try t("(update-in [:v] conj 1)", "{}", "{:v [1]}");
+    try t("(update-in [:s] conj 2 3)", "{:s #{1 2}}", "{:s #{1 2 3}}");
+    try t("(update-in [:l] conj 0)", "{:l (1 2)}", "{:l (0 1 2)}");
+    try t("(update-in [:m] conj [:b 2] {:c 3})", "{:m {:a 1}}", "{:m {:a 1 :b 2 :c 3}}");
+    try t("(update-in [:v] into [3 4])", "{:v [1 2]}", "{:v [1 2 3 4]}");
+    try t("(update-in [:m] assoc :b 2 :a 0)", "{:m {:a 1}}", "{:m {:a 0 :b 2}}");
+    try t("(update-in [:m] dissoc :a :zz)", "{:m {:a 1 :b 2}}", "{:m {:b 2}}");
+    try t("(update-in [:m] merge {:a 0 :c 3} nil)", "{:m {:a 1 :b 2}}", "{:m {:a 0 :b 2 :c 3}}");
+    try t("(update-in [:m] merge {:a 1})", "{}", "{:m {:a 1}}");
+    try t("(update-in [:s] str \"-b\" 1 :k)", "{:s \"a\"}", "{:s \"a-b1:k\"}");
+    try t("(update-in [:on] not)", "{:on true}", "{:on false}");
+    try t("(update-in [:on] not)", "{:on nil}", "{:on true}");
+    try t("(update-in [:v] sort)", "{:v [3 10 2 b a]}", "{:v [2 3 10 a b]}");
+    try t("(sort)", "{:b 1\n :a 2}", "{:a 2\n :b 1}");
+    try t("(update-in [:m] vals)", "{:m {:a 1 :b 2}}", "{:m [1 2]}");
+    try t("(update-in [:v] first)", "{:v [1 2]}", "{:v 1}");
+    try fails("(update-in [:n] inc)", "{:n :k}", "not a number");
+    try fails("(update-in [:n] inc)", "{}", "not a number");
+    try fails("(update-in [:n] frob)", "{}", "no function frob");
+    try fails("(update-in [:n] + 9223372036854775807)", "{:n 1}", "overflow");
+}
+
+test "ops on the whole form" {
+    try t("(assoc :b 2) (dissoc :a)", "{:a 1}", "{:b 2}");
+    try t("(assoc-in [] {:fresh true})", ";; c\n{:a 1}\n", ";; c\n{:fresh true}\n");
+    try t("(conj 3)", "[1 2]", "[1 2 3]");
+    try t("(merge {:a 1})", "", "{:a 1}\n");
+}
+
+test "later ops see what earlier ops did" {
+    try t("(assoc-in [:a] {}) (assoc-in [:a :b] 1) (update-in [:a :b] inc) (assoc-in [:a :c] [])  (update-in [:a :c] conj :x)", "{}", "{:a {:b 2 :c [:x]}}");
+    try t("(assoc-in [:a] 1) (dissoc-in [:a])", "{:z 0}", "{:z 0}");
+    try t("(update-in [:v] conj {:id 1}) (assoc-in [:v {:id 1} :on] true)", "{:v []}", "{:v [{:id 1 :on true}]}");
+}
+
+test "metadata, tags and namespaced maps are walked through" {
+    try t("(update-in [:m :n] inc)", "{:m ^:private {:n 41}}", "{:m ^:private {:n 42}}");
+    try t("(assoc-in [:p :test] 3)", "{:p #profile {:dev 1 :prod 2}}", "{:p #profile {:dev 1 :prod 2 :test 3}}");
+    try t("(get-in [:db/host])", "#:db{:host \"h\" :port 1}", "\"h\"\n");
+    try t("(assoc-in [:db/port] 2)", "#:db{:host \"h\" :port 1}", "#:db{:host \"h\" :port 2}");
+    try t("(assoc-in [:db/user] \"u\")", "#:db{:host \"h\"}", "#:db{:host \"h\" :user \"u\"}");
+    try t("(assoc-in [:plain] 1)", "#:db{:host \"h\"}", "#:db{:host \"h\" :_/plain 1}");
+    try t("(get-in [:plain])", "#:db{:_/plain 1}", "1\n");
+    try t("(get-in [:t])", "{:t #inst \"2026-01-01\"}", "#inst \"2026-01-01\"\n");
+    try t("(get-in [#inst \"2026\"])", "{\"2026\" :str #inst \"2026\" :inst}", ":inst\n");
+}
+
+test "discarded forms stay where they are and are not counted" {
+    try t("(assoc-in [:a] 9)", "{:a #_0 1 #_:b #_2}", "{:a #_0 9 #_:b #_2}");
+    try t("(get-in [1])", "[1 #_2 3]", "3\n");
+    try t("(dissoc-in [:a])", "{#_:x :a 1 :b 2}", "{#_:x :b 2}");
+    try t("(assoc-in [:plugins] 1)", "{:a 1\n #_#_:plugins {}\n :b 2}", "{:a 1\n #_#_:plugins {}\n :b 2\n :plugins 1}");
+    try t("(conj 1)", "[#_0]", "[#_0 1]");
+    try t("(count)", "[1 #_2 3]", "2");
+}
+
+test "a replaced value never runs into its neighbours" {
+    try t("(assoc-in [:a] 1)", "{:a\"x\":b 2}", "{:a 1 :b 2}");
+    try t("(assoc-in [0] a)", "[\"x\"\"y\"]", "[a \"y\"]");
+    try t("(assoc-in [] 7)", "1", "7");
+}
+
+test "bindings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var e: Engine = .{ .a = arena.allocator() };
+    const binds = [_]engine.Bind{
+        .{ .name = "cmd", .form = try e.atom("\"a \\\"b\\\"\"") },
+        .{ .name = "m", .form = try e.atom("{:k 1}") },
+    };
+    e.binds = &binds;
+    try testing.expectEqualStrings("{:c \"a \\\"b\\\"\" :h [{:k 1} {:cmd \"a \\\"b\\\"\"}]}", try e.runText("(assoc-in [:c] $cmd) (assoc-in [:h] [$m {:cmd $cmd}])", "{}"));
+    try fails("(assoc-in [:c] $nope)", "{}", "not bound");
+}
+
+test "errors name what is wrong" {
+    try fails("(assoc-in [:a :b] 1)", "{:a 5}", "cannot look up :b in 5");
+    try fails("(frob)", "{}", "no op frob");
+    try fails("(assoc-in :a 1)", "{}", "a path is a vector");
+    try fails("(assoc-in [:a] 1", "{}", "program:");
+    try fails("(assoc-in [:a])", "{}", "assoc-in takes");
+    try fails("(dissoc-in [])", "{}", "names something");
+    try fails("(assoc-in [:b] 1)", "{:a}", "odd number");
+    try fails(":a", "{}", "expected (op ...)");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var e: Engine = .{ .a = arena.allocator() };
+    try testing.expectError(error.Syntax, e.runText("(assoc-in [:a] 1)", "{:a [1 2}"));
+    try testing.expectError(error.Syntax, e.runText("(assoc-in [:a] 1)", "{:a \"open}"));
+}
+
+const Path = struct { text: []const u8, index: bool };
+
+/// Every path of f that a program can spell: map keys that are plain atoms and
+/// the first indexes of vectors and lists, to a bounded count.
+fn walk(e: *Engine, f: engine.Form, prefix: []const u8, out: *std.ArrayList(Path), limit: usize) !void {
+    if (out.items.len >= limit) return;
+    const kind = engine.kindOf(f);
+    var it = engine.Kids.of(f) orelse return;
+    switch (kind) {
+        .map => while (try it.next()) |k| {
+            const v = (try it.next()).?;
+            if (engine.kindOf(k) != .atom) continue;
+            const kt = try e.textOf(k);
+            if (std.mem.eql(u8, kt, "*") or std.mem.findAny(u8, kt[0..1], "$#^'~@") != null) continue;
+            const p = try std.fmt.allocPrint(e.a, "{s} {s}", .{ prefix, kt });
+            try out.append(e.a, .{ .text = p, .index = false });
+            try walk(e, v, p, out, limit);
+        },
+        .vector, .list => {
+            var i: usize = 0;
+            while (try it.next()) |v| : (i += 1) {
+                if (i == 6) break;
+                const p = try std.fmt.allocPrint(e.a, "{s} {d}", .{ prefix, i });
+                try out.append(e.a, .{ .text = p, .index = true });
+                try walk(e, v, p, out, limit);
+            }
+        },
+        else => {},
+    }
+}
+
+fn tokenCount(arena: std.mem.Allocator, src: []const u8) !usize {
+    const d = try doc_mod.Doc.init(arena, src);
+    return d.tags.len;
+}
+
+/// For every path of a real file: setting and removing there gives text that
+/// still parses, reads back as what was written, and differs from the input by
+/// exactly the tokens the op is about.
+fn property(src: []const u8, at_least: usize) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqual(@as(?[]const u8, null), doc_mod.describe(a, src, false));
+    var e: Engine = .{ .a = a };
+    const d = try a.create(doc_mod.Doc);
+    d.* = try doc_mod.Doc.init(a, src);
+    const forms = try e.top(d);
+    var paths: std.ArrayList(Path) = .empty;
+    for (forms.items.items) |item| {
+        if (!item.discard) try walk(&e, item.form, "", &paths, 600);
+    }
+    try testing.expect(paths.items.len >= at_least);
+    const before = try tokenCount(a, src);
+    for (paths.items) |path| {
+        const p = path.text;
+        const old = try run(a, try std.fmt.allocPrint(a, "(get-in [{s}])", .{p}), src);
+        // A key inside #:ns{...} is spelled with its namespace: not this walk's business.
+        if (old.len == 0) continue;
+        const old_tokens = try tokenCount(a, old) - 1;
+        errdefer std.debug.print("at path [{s}]\n", .{p});
+
+        const set = try run(a, try std.fmt.allocPrint(a, "(assoc-in [{s}] :sedn/new)", .{p}), src);
+        try testing.expectEqual(@as(?[]const u8, null), doc_mod.describe(a, set, false));
+        try testing.expectEqualStrings(":sedn/new\n", try run(a, try std.fmt.allocPrint(a, "(get-in [{s}])", .{p}), set));
+        try testing.expectEqual(before - old_tokens + 1, try tokenCount(a, set));
+
+        const gone = try run(a, try std.fmt.allocPrint(a, "(dissoc-in [{s}])", .{p}), src);
+        if (doc_mod.describe(a, gone, false)) |why| {
+            std.debug.print("dissoc-in [{s}]: {s}\n{s}\n", .{ p, why, gone });
+            return error.OutputDoesNotParse;
+        }
+        try testing.expectEqual(before - old_tokens - @intFromBool(!path.index), try tokenCount(a, gone));
+
+        // conj fails on an atom, which is not what is being checked here.
+        const grown = quiet(a, try std.fmt.allocPrint(a, "(update-in [{s}] conj [:sedn/k :sedn/v])", .{p}), src) orelse continue;
+        if (doc_mod.describe(a, grown, false)) |why| {
+            std.debug.print("conj at [{s}]: {s}\n{s}\n", .{ p, why, grown });
+            return error.OutputDoesNotParse;
+        }
+    }
+    try testing.expectEqualStrings(src, try run(a, "(identity)", src));
+    try testing.expectEqualStrings(src, try run(a, "(dissoc-in [:sedn/absent :x])", src));
+}
+
+test "property: every path of a hand-written configuration" {
+    try property(@embedFile("config.edn"), 30);
+}
+
+test "property: every path of clz-reader's grammar.edn" {
+    try property(@embedFile("grammar.edn"), 300);
+}

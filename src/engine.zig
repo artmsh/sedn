@@ -1,0 +1,1236 @@
+//! The editor: programs of Clojure-shaped operations applied to a document
+//! without parsing it into values and without printing it back.
+//!
+//! A form is a token range of a Doc (Form.src) until an operation has to change
+//! what is inside it. Then that one collection becomes a Coll: its children as a
+//! list, each with the source text that stood before it (whitespace, commas,
+//! comments). Rendering writes a Coll piece by piece and everything else as the
+//! source slice it already was, so the bytes of whatever no operation touched
+//! are the input's bytes. Later operations walk the same overlay, so they see
+//! the earlier ones without the text being lexed again.
+const std = @import("std");
+const reader = @import("clz_reader");
+const doc_mod = @import("doc.zig");
+const Allocator = std.mem.Allocator;
+const mem = std.mem;
+
+pub const Doc = doc_mod.Doc;
+const Tag = doc_mod.Tag;
+
+pub const Error = error{ OutOfMemory, Syntax, Fail };
+
+pub const Kind = enum { atom, map, vector, list, set, top };
+
+/// Tokens [tok, end) of a Doc: one form with its prefixes.
+pub const Src = struct {
+    doc: *const Doc,
+    tok: u32,
+    end: u32,
+
+    pub fn text(s: Src) []const u8 {
+        return s.doc.src[s.doc.starts[s.tok]..s.doc.ends[s.end - 1]];
+    }
+};
+
+pub const Form = union(enum) {
+    /// No value: a missing key, or an empty document. Reads as nil.
+    none,
+    src: Src,
+    coll: *Coll,
+};
+
+pub const Item = struct {
+    /// The text between the previous item (or the opener) and this one.
+    gap: []const u8,
+    form: Form,
+    /// A "#_ form": kept in place, invisible to every operation.
+    discard: bool = false,
+};
+
+/// A collection whose child list an operation changed or may change.
+pub const Coll = struct {
+    kind: Kind,
+    /// Everything up to and including the opener: prefixes too.
+    head: []const u8,
+    close: []const u8,
+    /// The ns of a "#:ns{...}" map, whose plain keyword keys are qualified by it.
+    ns: ?[]const u8 = null,
+    /// Tagged-literal prefixes, for equality.
+    tags: []const u8 = "",
+    items: std.ArrayList(Item) = .empty,
+    /// The text between the last item and the closer.
+    tail: []const u8 = "",
+};
+
+/// Output as the slices it is made of; adjacent ones are joined.
+pub const Out = struct {
+    parts: std.ArrayList([]const u8) = .empty,
+    len: usize = 0,
+
+    pub fn add(o: *Out, a: Allocator, s: []const u8) Allocator.Error!void {
+        if (s.len == 0) return;
+        o.len += s.len;
+        if (o.parts.items.len > 0) {
+            const last = &o.parts.items[o.parts.items.len - 1];
+            if (last.ptr + last.len == s.ptr) {
+                last.len += s.len;
+                return;
+            }
+        }
+        try o.parts.append(a, s);
+    }
+
+    pub fn flatten(o: *const Out, a: Allocator) Allocator.Error![]u8 {
+        const buf = try a.alloc(u8, o.len);
+        var n: usize = 0;
+        for (o.parts.items) |p| {
+            @memcpy(buf[n..][0..p.len], p);
+            n += p.len;
+        }
+        return buf;
+    }
+};
+
+pub const Fn = enum { identity, assoc, dissoc, conj, into, merge, inc, dec, @"+", @"-", @"*", str, not, sort, keys, vals, count, first, last };
+
+pub const Op = struct {
+    kind: enum { get, set, call, delete },
+    path: []const Form,
+    value: Form = .none,
+    f: Fn = .identity,
+    args: []const Form = &.{},
+};
+
+pub const Program = struct {
+    ops: []const Op,
+    /// Holds a get-in: the output is what it selected, not the document.
+    narrows: bool,
+};
+
+pub const Bind = struct { name: []const u8, form: Form };
+
+const Leaf = union(enum) {
+    set: Form,
+    call: struct { f: Fn, args: []const Form },
+    delete,
+};
+
+const Outcome = enum { keep, replaced, delete };
+
+const Shape = struct { kind: Kind, at: u32, ns: ?[]const u8 = null, tagged: bool = false };
+
+/// What a form is under its prefixes: metadata and tags are stepped over, so a
+/// path goes through "^:m {...}" and "#tag {...}" as through the map itself.
+fn shapeOf(s: Src) Shape {
+    const d = s.doc;
+    var sh: Shape = .{ .kind = .atom, .at = s.tok };
+    var i = s.tok;
+    while (true) {
+        switch (d.tags[i]) {
+            // Walked once already when the range was found: cannot fail.
+            .meta, .hash_discard => i = d.skip(i + 1, 1) catch unreachable,
+            .tagged_literal => {
+                sh.tagged = true;
+                i += 1;
+            },
+            .namespaced_map => {
+                const lex = d.text(i);
+                sh.tagged = true;
+                // "#:ns": "#::" and "#::alias" resolve against a namespace no file names.
+                if (lex.len > 2 and lex[2] != ':') sh.ns = lex[2..];
+                i += 1;
+            },
+            .lbrace => {
+                sh.kind = .map;
+                break;
+            },
+            .lbracket => {
+                sh.kind = .vector;
+                break;
+            },
+            .lparen => {
+                sh.kind = .list;
+                break;
+            },
+            .hash_set => {
+                sh.kind = .set;
+                break;
+            },
+            else => break,
+        }
+    }
+    sh.at = i;
+    return sh;
+}
+
+pub fn kindOf(f: Form) Kind {
+    return switch (f) {
+        .none => .atom,
+        .src => |s| shapeOf(s).kind,
+        .coll => |c| c.kind,
+    };
+}
+
+const AtomToken = struct { tag: Tag, text: []const u8 };
+
+/// The one token of an untagged atom, with its tag.
+fn atomToken(f: Form) ?AtomToken {
+    const s = switch (f) {
+        .src => |s| s,
+        else => return null,
+    };
+    const sh = shapeOf(s);
+    if (sh.kind != .atom or sh.tagged or sh.at + 1 != s.end) return null;
+    return .{ .tag = s.doc.tags[sh.at], .text = s.doc.text(sh.at) };
+}
+
+fn isNil(f: Form) bool {
+    if (f == .none) return true;
+    const t = atomToken(f) orelse return false;
+    return t.tag == .kw_nil;
+}
+
+fn isSymbol(f: Form, name: []const u8) bool {
+    const t = atomToken(f) orelse return false;
+    return t.tag == .symbol and mem.eql(u8, t.text, name);
+}
+
+fn symbolName(f: Form) ?[]const u8 {
+    const t = atomToken(f) orelse return null;
+    return if (t.tag == .symbol) t.text else null;
+}
+
+fn keywordName(f: Form) ?[]const u8 {
+    const t = atomToken(f) orelse return null;
+    return if (t.tag == .keyword) t.text[1..] else null;
+}
+
+fn intOf(f: Form) ?i64 {
+    const t = atomToken(f) orelse return null;
+    if (t.tag != .integer) return null;
+    return std.fmt.parseInt(i64, t.text, 10) catch null;
+}
+
+fn floatOf(f: Form) ?f64 {
+    const t = atomToken(f) orelse return null;
+    if (t.tag != .integer and t.tag != .float) return null;
+    return std.fmt.parseFloat(f64, t.text) catch null;
+}
+
+fn stringBody(f: Form) ?[]const u8 {
+    const t = atomToken(f) orelse return null;
+    return if (t.tag == .string) t.text[1 .. t.text.len - 1] else null;
+}
+
+/// The values of a collection, in order, discards left out.
+pub const Kids = union(enum) {
+    src: struct { d: *const Doc, i: u32, close: u32 },
+    coll: struct { c: *const Coll, i: usize = 0 },
+
+    pub fn of(f: Form) ?Kids {
+        switch (f) {
+            .none => return null,
+            .coll => |c| return .{ .coll = .{ .c = c } },
+            .src => |s| {
+                const sh = shapeOf(s);
+                if (sh.kind == .atom) return null;
+                return .{ .src = .{ .d = s.doc, .i = sh.at + 1, .close = s.doc.pairs[sh.at] } };
+            },
+        }
+    }
+
+    pub fn next(k: *Kids) error{Syntax}!?Form {
+        switch (k.*) {
+            .src => |*it| {
+                while (it.i < it.close and it.d.tags[it.i] == .hash_discard) it.i = try it.d.skip(it.i + 1, 1);
+                if (it.i >= it.close) return null;
+                const e = try it.d.skip(it.i, 1);
+                defer it.i = e;
+                return .{ .src = .{ .doc = it.d, .tok = it.i, .end = e } };
+            },
+            .coll => |*it| {
+                while (it.i < it.c.items.items.len) {
+                    const item = it.c.items.items[it.i];
+                    it.i += 1;
+                    if (!item.discard) return item.form;
+                }
+                return null;
+            },
+        }
+    }
+};
+
+const blank_chars = " \t\r\n,";
+
+fn hasNl(s: []const u8) bool {
+    return mem.findScalar(u8, s, '\n') != null;
+}
+
+fn lastLine(s: []const u8) []const u8 {
+    return if (mem.findScalarLast(u8, s, '\n')) |k| s[k + 1 ..] else s;
+}
+
+/// A gap holds whitespace, commas and comments only, so a ';' on its last line
+/// is a comment that would swallow whatever is written after the gap.
+fn openComment(gap: []const u8) bool {
+    return mem.findScalar(u8, lastLine(gap), ';') != null;
+}
+
+fn isBlank(s: []const u8) bool {
+    return mem.findNone(u8, s, blank_chars) == null;
+}
+
+pub const Engine = struct {
+    /// An arena: nothing is freed one by one.
+    a: Allocator,
+    /// What went wrong, after error.Fail.
+    msg: []const u8 = "",
+    binds: []const Bind = &.{},
+
+    fn fail(self: *Engine, comptime f: []const u8, args: anytype) Error {
+        self.msg = try std.fmt.allocPrint(self.a, f, args);
+        return error.Fail;
+    }
+
+    fn oddMap(self: *Engine) Error {
+        return self.fail("a map literal holds an odd number of forms", .{});
+    }
+
+    fn cat(self: *Engine, parts: []const []const u8) Error![]const u8 {
+        return mem.concat(self.a, u8, parts);
+    }
+
+    /// The text as a form of its own: lexed, so later operations can walk it.
+    pub fn atom(self: *Engine, text: []const u8) Error!Form {
+        const d = try self.a.create(Doc);
+        d.* = try Doc.init(self.a, text);
+        return .{ .src = .{ .doc = d, .tok = 0, .end = try d.skip(0, 1) } };
+    }
+
+    fn newColl(self: *Engine, kind: Kind) Error!*Coll {
+        const c = try self.a.create(Coll);
+        c.* = switch (kind) {
+            .map => .{ .kind = kind, .head = "{", .close = "}" },
+            .vector => .{ .kind = kind, .head = "[", .close = "]" },
+            .list => .{ .kind = kind, .head = "(", .close = ")" },
+            .set => .{ .kind = kind, .head = "#{", .close = "}" },
+            .atom, .top => unreachable,
+        };
+        return c;
+    }
+
+    fn seqOf(self: *Engine, kind: Kind, forms: []const Form) Error!Form {
+        const c = try self.newColl(kind);
+        for (forms, 0..) |f, i| try c.items.append(self.a, .{ .gap = if (i == 0) "" else " ", .form = f });
+        return .{ .coll = c };
+    }
+
+    pub fn render(self: *Engine, f: Form, out: *Out) Error!void {
+        switch (f) {
+            .none => try out.add(self.a, "nil"),
+            .src => |s| try out.add(self.a, s.text()),
+            .coll => |c| {
+                try out.add(self.a, c.head);
+                for (c.items.items) |it| {
+                    try out.add(self.a, it.gap);
+                    try self.render(it.form, out);
+                }
+                try out.add(self.a, c.tail);
+                try out.add(self.a, c.close);
+            },
+        }
+    }
+
+    pub fn textOf(self: *Engine, f: Form) Error![]const u8 {
+        switch (f) {
+            .none => return "nil",
+            .src => |s| return s.text(),
+            .coll => {
+                var out: Out = .{};
+                try self.render(f, &out);
+                return out.flatten(self.a);
+            },
+        }
+    }
+
+    /// Appends the forms of tokens [from, stop) to c, each with the text before it.
+    fn fill(self: *Engine, c: *Coll, d: *const Doc, from: u32, stop: u32, start: u32) Error!u32 {
+        var prev = start;
+        var i = from;
+        while (i < stop) {
+            const disc = d.tags[i] == .hash_discard;
+            const e = try d.skip(if (disc) i + 1 else i, 1);
+            try c.items.append(self.a, .{
+                .gap = d.src[prev..d.starts[i]],
+                .form = .{ .src = .{ .doc = d, .tok = i, .end = e } },
+                .discard = disc,
+            });
+            prev = d.ends[e - 1];
+            i = e;
+        }
+        return prev;
+    }
+
+    /// The document as a collection of its top-level forms. O(top-level forms).
+    pub fn top(self: *Engine, d: *const Doc) Error!*Coll {
+        const c = try self.a.create(Coll);
+        c.* = .{ .kind = .top, .head = "", .close = "" };
+        const eof: u32 = @intCast(d.tags.len - 1);
+        const prev = try self.fill(c, d, 0, eof, 0);
+        c.tail = d.src[prev..];
+        return c;
+    }
+
+    /// Turns the collection in slot into a Coll, once. O(its children).
+    fn materialize(self: *Engine, slot: *Form) Error!*Coll {
+        const s = switch (slot.*) {
+            .coll => |c| return c,
+            .none => unreachable,
+            .src => |s| s,
+        };
+        const sh = shapeOf(s);
+        std.debug.assert(sh.kind != .atom);
+        const d = s.doc;
+        const close = d.pairs[sh.at];
+        const c = try self.a.create(Coll);
+        c.* = .{
+            .kind = sh.kind,
+            .head = d.src[d.starts[s.tok]..d.ends[sh.at]],
+            .close = d.text(close),
+            .ns = sh.ns,
+            .tags = try self.tagsOf(slot.*),
+        };
+        const prev = try self.fill(c, d, sh.at + 1, close, d.ends[sh.at]);
+        c.tail = d.src[prev..d.starts[close]];
+        slot.* = .{ .coll = c };
+        return c;
+    }
+
+    /// Indexes of the items that are values.
+    fn vals(self: *Engine, c: *const Coll) Error![]u32 {
+        const list = try self.a.alloc(u32, c.items.items.len);
+        var n: usize = 0;
+        for (c.items.items, 0..) |it, i| {
+            if (it.discard) continue;
+            list[n] = @intCast(i);
+            n += 1;
+        }
+        return list[0..n];
+    }
+
+    /// The tagged-literal prefixes of a form, joined: "#inst", "#:ns".
+    fn tagsOf(self: *Engine, f: Form) Error![]const u8 {
+        const s = switch (f) {
+            .none => return "",
+            .coll => |c| return c.tags,
+            .src => |s| s,
+        };
+        const sh = shapeOf(s);
+        if (!sh.tagged) return "";
+        const d = s.doc;
+        var buf: std.ArrayList(u8) = .empty;
+        var i = s.tok;
+        while (i < sh.at) {
+            switch (d.tags[i]) {
+                .meta, .hash_discard => i = d.skip(i + 1, 1) catch unreachable,
+                else => {
+                    try buf.appendSlice(self.a, d.text(i));
+                    i += 1;
+                },
+            }
+        }
+        return buf.items;
+    }
+
+    /// The text of an atom from its own first token, prefixes of quote kind included.
+    fn atomText(f: Form) []const u8 {
+        const s = switch (f) {
+            .none => return "nil",
+            .coll => unreachable,
+            .src => |s| s,
+        };
+        return s.doc.src[s.doc.starts[shapeOf(s).at]..s.doc.ends[s.end - 1]];
+    }
+
+    /// Equality of forms as written: the same atoms, tags and nesting, map
+    /// entries and set members in any order, metadata and layout ignored.
+    /// Numbers compare by spelling, so 1 and 1.0 differ and so do 10 and 0xA.
+    fn eql(self: *Engine, a: Form, b: Form) Error!bool {
+        const kind = kindOf(a);
+        if (kind != kindOf(b)) return false;
+        if (!mem.eql(u8, try self.tagsOf(a), try self.tagsOf(b))) return false;
+        switch (kind) {
+            .atom => return mem.eql(u8, atomText(a), atomText(b)),
+            .vector, .list, .top => {
+                var x = Kids.of(a).?;
+                var y = Kids.of(b).?;
+                while (true) {
+                    const p = try x.next();
+                    const q = try y.next();
+                    if (p == null or q == null) return p == null and q == null;
+                    if (!try self.eql(p.?, q.?)) return false;
+                }
+            },
+            .set => {
+                var n: usize = 0;
+                var x = Kids.of(a).?;
+                while (try x.next()) |p| : (n += 1) {
+                    if (!try self.hasMember(b, p)) return false;
+                }
+                var y = Kids.of(b).?;
+                while (try y.next()) |_| {
+                    if (n == 0) return false;
+                    n -= 1;
+                }
+                return n == 0;
+            },
+            .map => {
+                var n: usize = 0;
+                var x = Kids.of(a).?;
+                while (try x.next()) |k| : (n += 1) {
+                    const v = (try x.next()) orelse return self.oddMap();
+                    const w = (try self.getKey(b, k)) orelse return false;
+                    if (!try self.eql(v, w)) return false;
+                }
+                var y = Kids.of(b).?;
+                while (try y.next()) |_| {
+                    _ = (try y.next()) orelse return self.oddMap();
+                    if (n == 0) return false;
+                    n -= 1;
+                }
+                return n == 0;
+            },
+        }
+    }
+
+    fn hasMember(self: *Engine, set: Form, x: Form) Error!bool {
+        var it = Kids.of(set).?;
+        while (try it.next()) |m| {
+            if (try self.eql(m, x)) return true;
+        }
+        return false;
+    }
+
+    fn nsOf(f: Form) ?[]const u8 {
+        return switch (f) {
+            .none => null,
+            .src => |s| shapeOf(s).ns,
+            .coll => |c| c.ns,
+        };
+    }
+
+    /// Whether key names the map key cand, in a map whose plain keyword keys
+    /// the namespace ns qualifies (":a" inside "#:ns{...}" is :ns/a).
+    fn keyEql(self: *Engine, key: Form, cand: Form, ns: ?[]const u8) Error!bool {
+        if (ns) |n| if (keywordName(cand)) |name| {
+            const want = keywordName(key) orelse return false;
+            if (mem.startsWith(u8, name, "_/")) return mem.eql(u8, want, name[2..]);
+            if (mem.findScalar(u8, name, '/') == null) {
+                return want.len == n.len + 1 + name.len and mem.startsWith(u8, want, n) and
+                    want[n.len] == '/' and mem.endsWith(u8, want, name);
+            }
+        };
+        return self.eql(key, cand);
+    }
+
+    /// The key as it has to be written inside c to mean what it means outside.
+    fn keyFor(self: *Engine, c: *const Coll, key: Form) Error!Form {
+        const n = c.ns orelse return key;
+        const name = keywordName(key) orelse return key;
+        if (name.len > n.len + 1 and mem.startsWith(u8, name, n) and name[n.len] == '/' and
+            mem.findScalar(u8, name[n.len + 1 ..], '/') == null)
+            return self.atom(try self.cat(&.{ ":", name[n.len + 1 ..] }));
+        if (mem.findScalar(u8, name, '/') == null) return self.atom(try self.cat(&.{ ":_/", name }));
+        return key;
+    }
+
+    fn getKey(self: *Engine, map: Form, key: Form) Error!?Form {
+        var it = Kids.of(map) orelse return null;
+        const ns = nsOf(map);
+        while (try it.next()) |k| {
+            const v = (try it.next()) orelse return self.oddMap();
+            if (try self.keyEql(key, k, ns)) return v;
+        }
+        return null;
+    }
+
+    const Seg = union(enum) { wildcard, match, key, index: i64, member };
+
+    /// What a path segment means inside a collection of this kind.
+    fn classify(self: *Engine, seg: Form, kind: Kind) Error!Seg {
+        if (isSymbol(seg, "*")) return .wildcard;
+        switch (kind) {
+            .map => return .key,
+            .set => return if (kindOf(seg) == .map) .match else .member,
+            .vector, .list, .top => {
+                if (kindOf(seg) == .map) return .match;
+                if (intOf(seg)) |n| return .{ .index = n };
+                return self.fail("{s} is not an index into a {t}", .{ try self.textOf(seg), kind });
+            },
+            .atom => unreachable,
+        }
+    }
+
+    /// Whether elem is a map holding every entry of the selector map.
+    fn matches(self: *Engine, elem: Form, sel: Form) Error!bool {
+        if (kindOf(elem) != .map) return false;
+        var it = Kids.of(sel).?;
+        while (try it.next()) |k| {
+            const want = (try it.next()) orelse return self.oddMap();
+            const got = (try self.getKey(elem, k)) orelse return false;
+            if (!try self.eql(want, got)) return false;
+        }
+        return true;
+    }
+
+    /// Appends what path selects under f. Reads only: nothing is materialized.
+    /// O(the siblings passed on the way to each match).
+    pub fn select(self: *Engine, f: Form, path: []const Form, out: *std.ArrayList(Form)) Error!void {
+        if (path.len == 0) {
+            if (f != .none) try out.append(self.a, f);
+            return;
+        }
+        const kind = kindOf(f);
+        if (kind == .atom) return;
+        const seg = path[0];
+        const rest = path[1..];
+        var it = Kids.of(f).?;
+        switch (try self.classify(seg, kind)) {
+            .wildcard => if (kind == .map) {
+                while (try it.next()) |_| {
+                    const v = (try it.next()) orelse return self.oddMap();
+                    try self.select(v, rest, out);
+                }
+            } else {
+                while (try it.next()) |v| try self.select(v, rest, out);
+            },
+            .match => while (try it.next()) |v| {
+                if (try self.matches(v, seg)) try self.select(v, rest, out);
+            },
+            .key => if (try self.getKey(f, seg)) |v| try self.select(v, rest, out),
+            .index => |n| {
+                var idx = n;
+                if (idx < 0) {
+                    var counter = Kids.of(f).?;
+                    while (try counter.next()) |_| idx += 1;
+                    if (idx < 0) return;
+                }
+                var i: i64 = 0;
+                while (try it.next()) |v| : (i += 1) {
+                    if (i == idx) return self.select(v, rest, out);
+                }
+            },
+            .member => while (try it.next()) |v| {
+                if (try self.eql(v, seg)) return self.select(v, rest, out);
+            },
+        }
+    }
+
+    fn fixGaps(c: *Coll, idx: usize) void {
+        const items = c.items.items;
+        if (idx > 0 and items[idx].gap.len == 0) items[idx].gap = " ";
+        if (idx + 1 < items.len and items[idx + 1].gap.len == 0) items[idx + 1].gap = " ";
+    }
+
+    /// The whitespace that puts a new line's entry under the existing ones.
+    fn indentOf(self: *Engine, c: *const Coll, vi: []const u32) Error![]const u8 {
+        const stride: usize = if (c.kind == .map) 2 else 1;
+        var k = vi.len;
+        while (k >= stride) : (k -= stride) {
+            const g = c.items.items[vi[k - stride]].gap;
+            if (hasNl(g)) return lastLine(g);
+        }
+        // Every entry sits on the opener's line: the column of the first one.
+        switch (c.items.items[vi[0]].form) {
+            .src => |s| {
+                const st = s.doc.starts[s.tok];
+                // That line up to the entry, its text blanked: tabs stay tabs.
+                const indent = try self.a.dupe(u8, lastLine(s.doc.src[0..st]));
+                for (indent) |*ch| {
+                    if (ch.* != '\t') ch.* = ' ';
+                }
+                return indent;
+            },
+            else => return " ",
+        }
+    }
+
+    /// Whether the first entry of c runs over more than one line.
+    fn spansLines(self: *Engine, c: *const Coll, vi: []const u32) Error!bool {
+        const stride: usize = if (c.kind == .map) 2 else 1;
+        for (vi[0..stride], 0..) |idx, k| {
+            const item = c.items.items[idx];
+            if (k > 0 and hasNl(item.gap)) return true;
+            if (hasNl(try self.textOf(item.form))) return true;
+        }
+        return false;
+    }
+
+    /// Adds one entry at the end of c (a key and a value, or an element), laid
+    /// out as the entries already there are: on a line of its own under them
+    /// when they are, after a separator like theirs when they share a line.
+    fn appendEntry(self: *Engine, c: *Coll, forms: []const Form) Error!void {
+        const vi = try self.vals(c);
+        const stride: usize = if (c.kind == .map) 2 else 1;
+        var gap: []const u8 = undefined;
+        if (vi.len < stride) {
+            if (isBlank(c.tail)) {
+                gap = if (c.items.items.len > 0) " " else "";
+                c.tail = "";
+            } else {
+                // Comments only: the entry goes after them.
+                gap = c.tail;
+                c.tail = "";
+            }
+        } else {
+            const last_gap = c.items.items[vi[vi.len - stride]].gap;
+            // A lone entry has no gap to copy: it is on lines of its own when the
+            // closer is, or when the entry itself runs over several lines.
+            const multiline = hasNl(last_gap) or (vi.len == stride and (hasNl(c.tail) or try self.spansLines(c, vi)));
+            const indent = try self.indentOf(c, vi);
+            var sep: []const u8 = " ";
+            if (multiline) {
+                sep = try self.cat(&.{ "\n", indent });
+            } else if (vi.len > stride and last_gap.len > 0 and isBlank(last_gap)) {
+                sep = last_gap;
+            }
+            gap = sep;
+            if (mem.findScalarLast(u8, c.tail, '\n')) |k| {
+                // A comment after the last entry stays with it, and the closer
+                // keeps the line it had.
+                const body = c.tail[0..k];
+                if (!isBlank(body)) gap = try self.cat(&.{ body, if (multiline) sep else try self.cat(&.{ "\n", indent }) });
+                c.tail = c.tail[k..];
+            }
+        }
+        try c.items.append(self.a, .{ .gap = gap, .form = forms[0] });
+        for (forms[1..]) |f| try c.items.append(self.a, .{ .gap = " ", .form = f });
+    }
+
+    fn prepend(self: *Engine, c: *Coll, f: Form) Error!void {
+        if (c.items.items.len == 0) return self.appendEntry(c, &.{f});
+        const first_gap = c.items.items[0].gap;
+        if (!hasNl(first_gap)) c.items.items[0].gap = " ";
+        try c.items.insert(self.a, 0, .{ .gap = first_gap, .form = f });
+    }
+
+    /// Removes items a..b (one entry) and joins the text around them. Comments
+    /// stay, except one that ends the removed entry's own line.
+    fn removeRange(self: *Engine, c: *Coll, a: usize, b: usize) Error!void {
+        const items = c.items.items;
+        const gb = items[a].gap;
+        const has_next = b + 1 < items.len;
+        var ga = if (has_next) items[b + 1].gap else c.tail;
+        const own_line = hasNl(gb) or a == 0;
+        if (own_line) {
+            const line = ga[0 .. mem.findScalar(u8, ga, '\n') orelse ga.len];
+            if (mem.findScalar(u8, line, ';') != null) ga = ga[line.len..];
+        }
+        var joined: []const u8 = undefined;
+        if (!hasNl(gb)) {
+            if (a > 0) {
+                joined = ga;
+            } else if (has_next and isBlank(ga)) {
+                joined = gb;
+            } else {
+                joined = try self.cat(&.{ gb, ga });
+            }
+        } else {
+            const lead = mem.findNone(u8, ga, " \t\r,") orelse ga.len;
+            if (lead < ga.len and ga[lead] == '\n') {
+                // The entry had its line to itself: the line goes.
+                joined = try self.cat(&.{ gb[0 .. mem.findScalarLast(u8, gb, '\n').? + 1], ga[lead + 1 ..] });
+            } else if (has_next) {
+                // A sibling shared the line and takes over its indentation.
+                joined = gb;
+            } else {
+                // The closer shared the line and moves up to what is left.
+                const kept = mem.trimEnd(u8, gb, blank_chars);
+                joined = if (kept.len == 0) ga else try self.cat(&.{ kept, "\n", ga });
+            }
+        }
+        try c.items.replaceRange(self.a, a, b - a + 1, &.{});
+        if (has_next) {
+            c.items.items[a].gap = if (a > 0 and joined.len == 0) " " else joined;
+        } else {
+            c.tail = if (c.items.items.len == 0 and isBlank(joined)) "" else joined;
+        }
+    }
+
+    /// Applies leaf to what path names under slot, creating the maps a missing
+    /// key needs, as assoc-in does. O(the children of each collection on the path).
+    fn transform(self: *Engine, slot: *Form, path: []const Form, leaf: Leaf) Error!Outcome {
+        if (path.len == 0) switch (leaf) {
+            .set => |v| {
+                slot.* = v;
+                return .replaced;
+            },
+            .call => |call_| {
+                try self.call(call_.f, slot, call_.args);
+                return .replaced;
+            },
+            .delete => return .delete,
+        };
+        const seg = path[0];
+        const rest = path[1..];
+        if (isNil(slot.*)) {
+            if (leaf == .delete or isSymbol(seg, "*")) return .keep;
+            var v: Form = .none;
+            _ = try self.transform(&v, rest, leaf);
+            if (v == .none) return .keep;
+            const m = try self.newColl(.map);
+            try self.appendEntry(m, &.{ seg, v });
+            slot.* = .{ .coll = m };
+            return .replaced;
+        }
+        if (kindOf(slot.*) == .atom) {
+            // Nothing under an atom to remove.
+            if (leaf == .delete) return .keep;
+            return self.fail("cannot look up {s} in {s}: not a collection", .{ try self.textOf(seg), try self.textOf(slot.*) });
+        }
+        const c = try self.materialize(slot);
+        const vi = try self.vals(c);
+        const stride: usize = if (c.kind == .map) 2 else 1;
+        if (vi.len % stride != 0) return self.oddMap();
+        const cls = try self.classify(seg, c.kind);
+        switch (cls) {
+            .wildcard, .match => {
+                // Backwards: a removal leaves the indexes before it valid.
+                var k = vi.len / stride;
+                while (k > 0) {
+                    k -= 1;
+                    const first = vi[k * stride];
+                    const vidx = vi[k * stride + stride - 1];
+                    if (cls == .match and !try self.matches(c.items.items[vidx].form, seg)) continue;
+                    try self.applyAt(c, first, vidx, rest, leaf);
+                }
+            },
+            .key => {
+                var k: usize = 0;
+                while (k < vi.len) : (k += 2) {
+                    if (!try self.keyEql(seg, c.items.items[vi[k]].form, c.ns)) continue;
+                    try self.applyAt(c, vi[k], vi[k + 1], rest, leaf);
+                    return .keep;
+                }
+                if (leaf == .delete) return .keep;
+                var v: Form = .none;
+                _ = try self.transform(&v, rest, leaf);
+                if (v != .none) try self.appendEntry(c, &.{ try self.keyFor(c, seg), v });
+            },
+            .index => |n| {
+                const count: i64 = @intCast(vi.len);
+                const idx = if (n < 0) n + count else n;
+                if (idx >= 0 and idx < count) {
+                    const vidx = vi[@intCast(idx)];
+                    try self.applyAt(c, vidx, vidx, rest, leaf);
+                } else if (leaf == .delete) {
+                    // Nothing there to remove.
+                } else if (idx == count) {
+                    var v: Form = .none;
+                    _ = try self.transform(&v, rest, leaf);
+                    if (v != .none) try self.appendEntry(c, &.{v});
+                } else {
+                    return self.fail("index {d} is out of range for a {t} of {d}", .{ n, c.kind, count });
+                }
+            },
+            .member => {
+                for (vi) |vidx| {
+                    if (!try self.eql(c.items.items[vidx].form, seg)) continue;
+                    if (leaf != .delete or rest.len != 0)
+                        return self.fail("a set member cannot be changed in place: dissoc-in it and conj the new one", .{});
+                    try self.removeRange(c, vidx, vidx);
+                    return .keep;
+                }
+                if (leaf != .delete) return self.fail("{s} is not in the set", .{try self.textOf(seg)});
+            },
+        }
+        return .keep;
+    }
+
+    /// transform on the value at item vidx of c, whose entry starts at item first.
+    fn applyAt(self: *Engine, c: *Coll, first: usize, vidx: usize, rest: []const Form, leaf: Leaf) Error!void {
+        switch (try self.transform(&c.items.items[vidx].form, rest, leaf)) {
+            .keep => {},
+            .replaced => fixGaps(c, vidx),
+            .delete => try self.removeRange(c, first, vidx),
+        }
+    }
+
+    fn one(self: *Engine, slot: *Form, key: *const Form, leaf: Leaf) Error!void {
+        _ = try self.transform(slot, key[0..1], leaf);
+    }
+
+    fn mergeMap(self: *Engine, slot: *Form, m: Form) Error!void {
+        var it = Kids.of(m).?;
+        while (try it.next()) |k| {
+            const v = (try it.next()) orelse return self.oddMap();
+            try self.one(slot, &k, .{ .set = v });
+        }
+    }
+
+    fn conj(self: *Engine, slot: *Form, x: Form) Error!void {
+        if (isNil(slot.*)) slot.* = .{ .coll = try self.newColl(.vector) };
+        switch (kindOf(slot.*)) {
+            .atom, .top => return self.fail("cannot conj onto {s}", .{try self.textOf(slot.*)}),
+            .vector => try self.appendEntry(try self.materialize(slot), &.{x}),
+            .list => try self.prepend(try self.materialize(slot), x),
+            .set => if (!try self.hasMember(slot.*, x)) try self.appendEntry(try self.materialize(slot), &.{x}),
+            .map => switch (kindOf(x)) {
+                .map => try self.mergeMap(slot, x),
+                .vector => {
+                    var it = Kids.of(x).?;
+                    const k = try it.next();
+                    const v = try it.next();
+                    if (v == null or (try it.next()) != null) return self.fail("conj onto a map takes a map or a [key value] pair", .{});
+                    try self.one(slot, &k.?, .{ .set = v.? });
+                },
+                else => return self.fail("conj onto a map takes a map or a [key value] pair", .{}),
+            },
+        }
+    }
+
+    const Arith = enum { add, sub, mul };
+
+    fn arith(self: *Engine, slot: *Form, op: Arith, args: []const Form, unit: ?i64, name: []const u8) Error!void {
+        if (unit == null and args.len == 0) return self.fail("{s} takes a number", .{name});
+        if (unit != null and args.len != 0) return self.fail("{s} takes no arguments", .{name});
+        ints: {
+            var acc = intOf(slot.*) orelse break :ints;
+            if (unit) |u| {
+                acc = step(i64, op, acc, u) orelse return self.fail("{s}: integer overflow", .{name});
+            } else for (args) |x| {
+                const n = intOf(x) orelse break :ints;
+                acc = step(i64, op, acc, n) orelse return self.fail("{s}: integer overflow", .{name});
+            }
+            slot.* = try self.atom(try std.fmt.allocPrint(self.a, "{d}", .{acc}));
+            return;
+        }
+        var acc = floatOf(slot.*) orelse return self.fail("{s}: {s} is not a number", .{ name, try self.textOf(slot.*) });
+        if (unit) |u| {
+            acc = step(f64, op, acc, @floatFromInt(u)).?;
+        } else for (args) |x| {
+            const n = floatOf(x) orelse return self.fail("{s}: {s} is not a number", .{ name, try self.textOf(x) });
+            acc = step(f64, op, acc, n).?;
+        }
+        var text: []const u8 = try std.fmt.allocPrint(self.a, "{d}", .{acc});
+        // A float stays one: "3" would read back as an integer.
+        if (mem.findAny(u8, text, ".en") == null) text = try self.cat(&.{ text, ".0" });
+        slot.* = try self.atom(text);
+    }
+
+    fn step(comptime T: type, op: Arith, x: T, y: T) ?T {
+        if (T == f64) return switch (op) {
+            .add => x + y,
+            .sub => x - y,
+            .mul => x * y,
+        };
+        return switch (op) {
+            .add => std.math.add(T, x, y) catch null,
+            .sub => std.math.sub(T, x, y) catch null,
+            .mul => std.math.mul(T, x, y) catch null,
+        };
+    }
+
+    fn strOf(self: *Engine, slot: *Form, args: []const Form) Error!void {
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.append(self.a, '"');
+        for (0..args.len + 1) |i| {
+            const f = if (i == 0) slot.* else args[i - 1];
+            if (isNil(f)) continue;
+            if (stringBody(f)) |body| {
+                try buf.appendSlice(self.a, body);
+            } else {
+                try escapeInto(self.a, &buf, try self.textOf(f));
+            }
+        }
+        try buf.append(self.a, '"');
+        slot.* = try self.atom(buf.items);
+    }
+
+    const SortKey = struct { int: ?i64, text: []const u8, forms: [2]Form };
+
+    fn sortLess(_: void, x: SortKey, y: SortKey) bool {
+        if (x.int != null and y.int != null) return x.int.? < y.int.?;
+        if ((x.int == null) != (y.int == null)) return x.int != null;
+        return mem.lessThan(u8, x.text, y.text);
+    }
+
+    /// Sorts the elements of a vector, list or set, or the entries of a map by
+    /// key: integers by value and before everything else, the rest by their
+    /// text. The layout stays where it was and the forms move through it, so a
+    /// comment keeps its line, not its entry.
+    fn sort(self: *Engine, slot: *Form) Error!void {
+        if (isNil(slot.*)) return;
+        if (kindOf(slot.*) == .atom) return self.fail("cannot sort {s}", .{try self.textOf(slot.*)});
+        const c = try self.materialize(slot);
+        const vi = try self.vals(c);
+        const stride: usize = if (c.kind == .map) 2 else 1;
+        if (vi.len % stride != 0) return self.oddMap();
+        const keys = try self.a.alloc(SortKey, vi.len / stride);
+        for (keys, 0..) |*k, i| {
+            const f = c.items.items[vi[i * stride]].form;
+            k.* = .{ .int = intOf(f), .text = try self.textOf(f), .forms = .{ f, c.items.items[vi[i * stride + stride - 1]].form } };
+        }
+        mem.sort(SortKey, keys, {}, sortLess);
+        for (keys, 0..) |k, i| {
+            c.items.items[vi[i * stride]].form = k.forms[0];
+            c.items.items[vi[i * stride + stride - 1]].form = k.forms[1];
+            fixGaps(c, vi[i * stride]);
+            fixGaps(c, vi[i * stride + stride - 1]);
+        }
+    }
+
+    fn call(self: *Engine, f: Fn, slot: *Form, args: []const Form) Error!void {
+        switch (f) {
+            .identity => {},
+            .assoc => {
+                if (args.len == 0 or args.len % 2 != 0) return self.fail("assoc takes key value pairs", .{});
+                var i: usize = 0;
+                while (i < args.len) : (i += 2) try self.one(slot, &args[i], .{ .set = args[i + 1] });
+            },
+            .dissoc => for (args) |*k| try self.one(slot, k, .delete),
+            .conj => for (args) |x| try self.conj(slot, x),
+            .into => for (args) |x| {
+                if (isNil(x)) continue;
+                if (kindOf(x) == .map) {
+                    try self.conj(slot, x);
+                    continue;
+                }
+                var it = Kids.of(x) orelse return self.fail("into takes collections, not {s}", .{try self.textOf(x)});
+                while (try it.next()) |e| try self.conj(slot, e);
+            },
+            .merge => for (args) |m| {
+                if (isNil(m)) continue;
+                if (kindOf(m) != .map) return self.fail("merge takes maps, not {s}", .{try self.textOf(m)});
+                if (!isNil(slot.*) and kindOf(slot.*) != .map) return self.fail("cannot merge into {s}", .{try self.textOf(slot.*)});
+                try self.mergeMap(slot, m);
+            },
+            .inc => try self.arith(slot, .add, args, 1, "inc"),
+            .dec => try self.arith(slot, .sub, args, 1, "dec"),
+            .@"+" => try self.arith(slot, .add, args, null, "+"),
+            .@"-" => try self.arith(slot, .sub, args, null, "-"),
+            .@"*" => try self.arith(slot, .mul, args, null, "*"),
+            .str => try self.strOf(slot, args),
+            .not => {
+                const t = atomToken(slot.*);
+                const falsy = slot.* == .none or (t != null and (t.?.tag == .kw_nil or t.?.tag == .kw_false));
+                slot.* = try self.atom(if (falsy) "true" else "false");
+            },
+            .sort => try self.sort(slot),
+            .keys, .vals => {
+                if (isNil(slot.*)) return;
+                if (kindOf(slot.*) != .map) return self.fail("{t} takes a map, not {s}", .{ f, try self.textOf(slot.*) });
+                var list: std.ArrayList(Form) = .empty;
+                var it = Kids.of(slot.*).?;
+                while (try it.next()) |k| {
+                    const v = (try it.next()) orelse return self.oddMap();
+                    try list.append(self.a, if (f == .keys) k else v);
+                }
+                slot.* = try self.seqOf(.vector, list.items);
+            },
+            .count => {
+                var n: usize = 0;
+                if (!isNil(slot.*)) {
+                    var it = Kids.of(slot.*) orelse return self.fail("cannot count {s}", .{try self.textOf(slot.*)});
+                    while (try it.next()) |_| n += 1;
+                    if (kindOf(slot.*) == .map) n /= 2;
+                }
+                slot.* = try self.atom(try std.fmt.allocPrint(self.a, "{d}", .{n}));
+            },
+            .first, .last => {
+                if (isNil(slot.*)) return;
+                var it = Kids.of(slot.*) orelse return self.fail("{t} takes a collection, not {s}", .{ f, try self.textOf(slot.*) });
+                var found: Form = .none;
+                while (try it.next()) |x| {
+                    found = x;
+                    if (f == .first) break;
+                }
+                slot.* = found;
+            },
+        }
+    }
+
+    /// Replaces each $name in a program form with what it is bound to.
+    fn subst(self: *Engine, f: Form) Error!Form {
+        const s = switch (f) {
+            .src => |s| s,
+            else => return f,
+        };
+        const d = s.doc;
+        const any = for (s.tok..s.end) |i| {
+            if (d.tags[i] == .symbol and d.src[d.starts[i]] == '$') break true;
+        } else false;
+        if (!any) return f;
+        if (s.end == s.tok + 1) {
+            const name = d.text(s.tok)[1..];
+            for (self.binds) |b| {
+                if (mem.eql(u8, b.name, name)) return b.form;
+            }
+            return self.fail("\x24{s} is not bound: pass --arg {s} TEXT or --edn {s} EDN", .{ name, name, name });
+        }
+        if (kindOf(f) == .atom) return f;
+        var copy = f;
+        const c = try self.materialize(&copy);
+        for (c.items.items) |*it| {
+            if (!it.discard) it.form = try self.subst(it.form);
+        }
+        return copy;
+    }
+
+    fn pathOf(self: *Engine, f: Form) Error![]const Form {
+        if (kindOf(f) != .vector) return self.fail("a path is a vector, not {s}", .{try self.textOf(f)});
+        var list: std.ArrayList(Form) = .empty;
+        var it = Kids.of(f).?;
+        while (try it.next()) |x| try list.append(self.a, x);
+        return list.items;
+    }
+
+    /// Reads a program: one or more (op ...) forms, run in order.
+    pub fn compile(self: *Engine, text: []const u8, binds: []const Bind) Error!Program {
+        self.binds = binds;
+        if (doc_mod.describe(self.a, text, false)) |why| return self.fail("program: {s}", .{why});
+        const d = try self.a.create(Doc);
+        d.* = Doc.init(self.a, text) catch |e| switch (e) {
+            error.Syntax => return self.fail("program: unbalanced brackets", .{}),
+            error.OutOfMemory => return e,
+        };
+        const forms = try self.top(d);
+        var ops: std.ArrayList(Op) = .empty;
+        var narrows = false;
+        for (forms.items.items) |item| {
+            if (item.discard) continue;
+            if (kindOf(item.form) != .list) return self.fail("program: expected (op ...), found {s}", .{try self.textOf(item.form)});
+            var it = Kids.of(item.form).?;
+            const head = (try it.next()) orelse return self.fail("program: () names no op", .{});
+            const name = symbolName(head) orelse return self.fail("program: {s} is not an op", .{try self.textOf(head)});
+            var list: std.ArrayList(Form) = .empty;
+            while (try it.next()) |x| try list.append(self.a, try self.subst(x));
+            const r = list.items;
+            if (mem.eql(u8, name, "get-in")) {
+                if (r.len != 1) return self.fail("get-in takes a path", .{});
+                try ops.append(self.a, .{ .kind = .get, .path = try self.pathOf(r[0]) });
+                narrows = true;
+            } else if (mem.eql(u8, name, "assoc-in")) {
+                if (r.len != 2) return self.fail("assoc-in takes a path and a value", .{});
+                try ops.append(self.a, .{ .kind = .set, .path = try self.pathOf(r[0]), .value = r[1] });
+            } else if (mem.eql(u8, name, "dissoc-in")) {
+                if (r.len != 1) return self.fail("dissoc-in takes a path", .{});
+                const path = try self.pathOf(r[0]);
+                if (path.len == 0) return self.fail("dissoc-in takes a path that names something", .{});
+                try ops.append(self.a, .{ .kind = .delete, .path = path });
+            } else if (mem.eql(u8, name, "update-in")) {
+                if (r.len < 2) return self.fail("update-in takes a path and a function", .{});
+                const fname = symbolName(r[1]) orelse return self.fail("update-in: {s} is not a function", .{try self.textOf(r[1])});
+                const f = std.meta.stringToEnum(Fn, fname) orelse return self.fail("update-in: no function {s} (see sedn --help)", .{fname});
+                try ops.append(self.a, .{ .kind = .call, .path = try self.pathOf(r[0]), .f = f, .args = r[2..] });
+            } else {
+                const f = std.meta.stringToEnum(Fn, name) orelse return self.fail("program: no op {s} (see sedn --help)", .{name});
+                try ops.append(self.a, .{ .kind = .call, .path = &.{}, .f = f, .args = r });
+            }
+        }
+        if (ops.items.len == 0) return self.fail("program: no op", .{});
+        return .{ .ops = ops.items, .narrows = narrows };
+    }
+
+    /// Runs prog on one value and appends what comes of it: the value as changed,
+    /// or whatever its get-in ops selected.
+    fn run(self: *Engine, prog: Program, root: Form, outs: *std.ArrayList(Form)) Error!Outcome {
+        var cur: std.ArrayList(Form) = .empty;
+        try cur.append(self.a, root);
+        var outcome: Outcome = .keep;
+        for (prog.ops) |op| switch (op.kind) {
+            .get => {
+                var next: std.ArrayList(Form) = .empty;
+                for (cur.items) |f| try self.select(f, op.path, &next);
+                cur = next;
+            },
+            .set, .call, .delete => {
+                const leaf: Leaf = switch (op.kind) {
+                    .set => .{ .set = op.value },
+                    .call => .{ .call = .{ .f = op.f, .args = op.args } },
+                    else => .delete,
+                };
+                for (cur.items) |*slot| {
+                    if (try self.transform(slot, op.path, leaf) == .replaced) outcome = .replaced;
+                }
+            },
+        };
+        try outs.appendSlice(self.a, cur.items);
+        return outcome;
+    }
+
+    /// Runs prog on every top-level form of src and writes the result to out:
+    /// the document, or one selected value per line when the program narrows.
+    /// raw writes a selected string as its characters. Returns how many values
+    /// were written. O(src) to lex, then O(what the paths walk).
+    pub fn process(self: *Engine, prog: Program, src: []const u8, out: *Out, raw: bool) Error!usize {
+        const d = try self.a.create(Doc);
+        d.* = try Doc.init(self.a, src);
+        const t = try self.top(d);
+        const vi = try self.vals(t);
+        var outs: std.ArrayList(Form) = .empty;
+        if (prog.narrows) {
+            if (vi.len == 0) {
+                _ = try self.run(prog, .none, &outs);
+            } else for (vi) |i| {
+                _ = try self.run(prog, t.items.items[i].form, &outs);
+            }
+            for (outs.items) |f| {
+                if (raw) if (stringBody(f)) |body| {
+                    const plain = reader.parser.Parser.unescape(self.a, body) catch |e| switch (e) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.BadEscape => return self.fail("{s} has an escape that cannot be decoded", .{try self.textOf(f)}),
+                    };
+                    try out.add(self.a, plain);
+                    try out.add(self.a, "\n");
+                    continue;
+                };
+                try self.render(f, out);
+                try out.add(self.a, "\n");
+            }
+            return outs.items.len;
+        }
+        if (vi.len == 0) {
+            // Nothing to edit yet: the program builds the first form.
+            _ = try self.run(prog, .none, &outs);
+            if (outs.items[0] != .none) {
+                try t.items.append(self.a, .{
+                    .gap = if (openComment(t.tail)) try self.cat(&.{ t.tail, "\n" }) else t.tail,
+                    .form = outs.items[0],
+                });
+                t.tail = "\n";
+            }
+        } else for (vi) |i| {
+            outs.clearRetainingCapacity();
+            const outcome = try self.run(prog, t.items.items[i].form, &outs);
+            t.items.items[i].form = outs.items[0];
+            if (outcome == .replaced and outs.items[0] != .coll) fixGaps(t, i);
+        }
+        try self.render(.{ .coll = t }, out);
+        return 1;
+    }
+
+    /// process, to one string.
+    pub fn runText(self: *Engine, program: []const u8, src: []const u8) Error![]const u8 {
+        const prog = try self.compile(program, self.binds);
+        var out: Out = .{};
+        _ = try self.process(prog, src, &out, false);
+        return out.flatten(self.a);
+    }
+};
+
+/// Appends text as the body of a string literal.
+pub fn escapeInto(a: Allocator, buf: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
+    for (text) |ch| switch (ch) {
+        '"' => try buf.appendSlice(a, "\\\""),
+        '\\' => try buf.appendSlice(a, "\\\\"),
+        '\n' => try buf.appendSlice(a, "\\n"),
+        '\r' => try buf.appendSlice(a, "\\r"),
+        '\t' => try buf.appendSlice(a, "\\t"),
+        else => try buf.append(a, ch),
+    };
+}
+
+test {
+    _ = @import("engine_test.zig");
+}

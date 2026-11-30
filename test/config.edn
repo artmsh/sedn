@@ -1,0 +1,31 @@
+;; A configuration in the shape sedn is meant for: comments, mixed layout, selectors.
+{
+  :settings [
+    ;; shared status line
+    {:id :statusline
+     :in :all :acli [:claude]
+     :status-line {:type "command"
+                   :command "\"$HOME/bin/statusline\" --agent cc"}}
+    #_{:id :disabled
+       :model "opus"}
+    {:cleanup-period-days 3650 :in :all :acli [:claude]}
+  ]
+  :providers [{:id :sw
+               :url "https://example.test"
+               :headers {"x-provider" "sw"}
+               :models [{:id "a" :name "A"}   ; first
+                        {:id "b" :name "B"
+                         :input [:text :image]}]}]
+  :skills {[setup "agent-config"] {:in :all :acli [:claude :codex]}
+           [setup "tv-port"] {:in :all}}
+  ;; hooks declared here are written to settings.json
+  :hooks [{:id :guard :event :PreToolUse :matcher "mcp__x__.*"
+           :command "$HOME/.claude/hooks/guard.sh" :timeout 10 :in :all :acli [:claude]}]
+  :limits #{1 2 3}
+  :meta ^:private {:n 41, :ratio 0.5}
+  :tagged #profile {:dev 1 :prod 2}
+  :ns #:db{:host "h" :port 5432}
+  #_#_:plugins {}
+  :extensions {
+  }
+}
