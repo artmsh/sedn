@@ -1,0 +1,16 @@
+#!/bin/sh
+# Fires on every ref update (commit, merge, rebase, reset, pull). When the release branch moved,
+# run install-release in the background. Config: install.conf next to this file.
+[ "$1" = committed ] || exit 0
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/install.conf"
+hit=
+while read -r old new ref; do
+  [ "$ref" = "refs/heads/$BRANCH" ] && [ "$old" != "$new" ] && hit=1
+done
+[ -n "$hit" ] || exit 0
+repo=$(git rev-parse --absolute-git-dir)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+mkdir -p "$HOME/.local/state/$NAME"
+GIT_REPO="$repo" nohup "$here/install-release" >>"$HOME/.local/state/$NAME/hook.log" 2>&1 </dev/null &
+exit 0
