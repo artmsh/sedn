@@ -1,8 +1,11 @@
 #!/bin/sh
+# release-install-hook template v2
 # Build the committed state of $BRANCH (not the worktree) and install it, only when the build inputs
 # changed (tree hashes + toolchain version) AND the resulting binary differs from the installed one.
 # Failure: macOS notification + $state/FAILED (removed on next success). Config: install.conf.
 # Optional hooks/install-post (repo-specific extra targets) runs after each build; see SKILL.md.
+# Lock: $state/lock/pid names the holder (pid + start time); a lock whose holder is gone is taken
+# over. A run that finds a live holder leaves $state/again, and the holder runs another pass.
 set -eu
 export PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH
 here=$(cd "$(dirname "$0")" && pwd)
@@ -11,44 +14,104 @@ git="git --git-dir=${GIT_REPO:?}"
 state=$HOME/.local/state/$NAME
 mkdir -p "$state" "$(dirname "$DEST")"
 lock=$state/lock
-mkdir "$lock" 2>/dev/null || { echo "$(date +%T) busy, skip"; exit 0; }
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp" "$lock"' EXIT
+again=$state/again
+ts() { date +%T; }
+
+if [ "${1:-}" = --pass ]; then
+  # One pass, as its own process so set -e holds. Exit 0: installed or unchanged; 1: build failed.
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  while :; do
+    # Hash and archive the same commit even if the branch moves during a build.
+    rev=$($git rev-parse --verify "refs/heads/$BRANCH")
+    key=$( { for p in $INPUTS; do $git rev-parse -q --verify "$rev:$p" || true; done; eval "$TOOLCHAIN_VERSION"; } | shasum | cut -d' ' -f1)
+    if [ -x "$DEST" ] && [ "$(cat "$state/key" 2>/dev/null)" = "$key" ]; then
+      echo "$(ts) $key unchanged, skip"; exit 0
+    fi
+    rm -rf "$tmp/src"; mkdir "$tmp/src"
+    $git archive "$rev" | tar -x -C "$tmp/src"
+    echo "$(ts) building $key"
+    OUT=$tmp/out; export OUT
+    if ! (cd "$tmp/src" && eval "$BUILD") >"$state/build.log" 2>&1; then
+      echo "$(ts) build FAILED (see $state/build.log)"
+      { echo "$(ts) $BRANCH@$rev"; tail -20 "$state/build.log"; } > "$state/FAILED"
+      osascript -e "display notification \"$NAME build of $BRANCH failed; see $state/FAILED\" with title \"$NAME install\" sound name \"Basso\"" >/dev/null 2>&1 || true
+      exit 1
+    fi
+    rm -f "$state/FAILED"
+    if [ -x "$DEST" ] && [ "$(shasum <"$OUT/$ARTIFACT")" = "$(shasum <"$DEST")" ]; then
+      echo "$(ts) binary identical, not installed"
+    else
+      cp "$OUT/$ARTIFACT" "$DEST.new" && mv -f "$DEST.new" "$DEST"
+      echo "$(ts) installed $DEST"
+    fi
+    if [ -x "$here/install-post" ]; then
+      # Its failure is logged, never blocks the key: the local install already succeeded.
+      mkdir -p "$tmp/post"
+      rc=0
+      (cd "$tmp/src" && SRC=$tmp/src OUT=$tmp/post STATE=$state REV=$rev KEY=$key "$here/install-post") \
+        >"$state/post.log" 2>&1 || rc=$?
+      tail -n 1 "$state/post.log" || true
+      [ $rc = 0 ] || echo "$(ts) install-post FAILED (exit $rc, see $state/post.log)"
+      rm -rf "$tmp/post"
+    fi
+    echo "$key" > "$state/key"
+    # branch may have moved during the build; loop re-checks and exits when stable
+  done
+fi
+
+# --- lock ---
+started() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/  */ /g;s/^ //;s/ $//'; }
+me="$$ $(started $$)"
+holder() { cat "$lock/pid" 2>/dev/null || true; }
+alive() { # "pid start": the pid runs and started at that time (a reused pid is not the holder)
+  p=${1%% *}
+  case $p in ''|*[!0-9]*) return 1;; esac
+  [ "$(started "$p")" = "${1#* }" ]
+}
+take() {
+  mkdir "$lock" 2>/dev/null || return 1
+  echo "$me" > "$lock/pid.$$" && mv -f "$lock/pid.$$" "$lock/pid"
+}
+acquire() {
+  take && return 0
+  h=$(holder)
+  if [ -z "$h" ]; then
+    # No pid file: killed between mkdir and the pid write, or a holder from template v1 (no pid).
+    [ -d "$lock" ] && [ -z "$(find "$lock" -maxdepth 0 -mmin +15 2>/dev/null)" ] && return 1
+  elif alive "$h"; then
+    return 1
+  fi
+  # Stale. Rename it aside (one renamer wins), then check we moved the lock we judged.
+  aside=$lock.stale.$$
+  mv "$lock" "$aside" 2>/dev/null || return 1
+  got=$(cat "$aside/pid" 2>/dev/null || true)
+  if [ "$got" != "$h" ]; then
+    # Another run took over in between; we moved its live lock. Put it back.
+    mv "$aside" "$lock" 2>/dev/null || true
+    return 1
+  fi
+  rm -rf "$aside"
+  echo "$(ts) stale lock taken over (holder ${h:-unknown, no pid file} is gone)"
+  take
+}
+release() { [ "$(holder)" = "$me" ] && rm -rf "$lock"; return 0; }
+
+touch "$again"   # before trying the lock, so a holder that releases after this sees it
+if ! acquire; then
+  echo "$(ts) busy (holder $(holder | cut -d' ' -f1)), queued"
+  exit 0
+fi
+trap release EXIT
+trap 'exit 129' HUP; trap 'exit 143' TERM; trap 'exit 130' INT
 
 while :; do
-  # Hash and archive the same commit even if the branch moves during a build.
-  rev=$($git rev-parse --verify "refs/heads/$BRANCH")
-  key=$( { for p in $INPUTS; do $git rev-parse -q --verify "$rev:$p" || true; done; eval "$TOOLCHAIN_VERSION"; } | shasum | cut -d' ' -f1)
-  if [ -x "$DEST" ] && [ "$(cat "$state/key" 2>/dev/null)" = "$key" ]; then
-    echo "$(date +%T) $key unchanged, skip"; exit 0
-  fi
-  rm -rf "$tmp/src"; mkdir "$tmp/src"
-  $git archive "$rev" | tar -x -C "$tmp/src"
-  echo "$(date +%T) building $key"
-  OUT=$tmp/out; export OUT
-  if ! (cd "$tmp/src" && eval "$BUILD") >"$state/build.log" 2>&1; then
-    echo "$(date +%T) build FAILED (see $state/build.log)"
-    { echo "$(date +%T) $BRANCH@$rev"; tail -20 "$state/build.log"; } > "$state/FAILED"
-    osascript -e "display notification \"$NAME build of $BRANCH failed; see $state/FAILED\" with title \"$NAME install\" sound name \"Basso\"" >/dev/null 2>&1 || true
-    exit 1
-  fi
-  rm -f "$state/FAILED"
-  if [ -x "$DEST" ] && [ "$(shasum <"$OUT/$ARTIFACT")" = "$(shasum <"$DEST")" ]; then
-    echo "$(date +%T) binary identical, not installed"
-  else
-    cp "$OUT/$ARTIFACT" "$DEST.new" && mv -f "$DEST.new" "$DEST"
-    echo "$(date +%T) installed $DEST"
-  fi
-  if [ -x "$here/install-post" ]; then
-    # Its failure is logged, never blocks the key: the local install already succeeded.
-    mkdir -p "$tmp/post"
-    rc=0
-    (cd "$tmp/src" && SRC=$tmp/src OUT=$tmp/post STATE=$state REV=$rev KEY=$key "$here/install-post") \
-      >"$state/post.log" 2>&1 || rc=$?
-    tail -n 1 "$state/post.log" || true
-    [ $rc = 0 ] || echo "$(date +%T) install-post FAILED (exit $rc, see $state/post.log)"
-    rm -rf "$tmp/post"
-  fi
-  echo "$key" > "$state/key"
-  # branch may have moved during the build; loop re-checks and exits when stable
+  rm -f "$again"   # before the pass reads the ref: any later mark means a newer ref
+  rc=0
+  "$here/$(basename "$0")" --pass || rc=$?
+  [ -n "${RELEASE_HOOK_TEST_STALL:-}" ] && sleep "$RELEASE_HOOK_TEST_STALL"   # fixtures only
+  release
+  [ -e "$again" ] || exit $rc
+  acquire || exit $rc   # someone else holds it now and reads the newest ref itself
+  echo "$(ts) newer ref queued, another pass"
 done

@@ -1,6 +1,9 @@
 #!/bin/sh
+# release-install-hook template v2
 # Fires on every ref update (commit, merge, rebase, reset, pull). When the release branch moved,
-# run install-release in the background. Config: install.conf next to this file.
+# run install-release in the background, in its own session: the caller's process group is often
+# killed right after the merge (an agent's tool shell torn down by hc kill), and nohup alone only
+# survives SIGHUP. Config: install.conf next to this file.
 [ "$1" = committed ] || exit 0
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/install.conf"
@@ -12,5 +15,11 @@ done
 repo=$(git rev-parse --absolute-git-dir)
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
 mkdir -p "$HOME/.local/state/$NAME"
-GIT_REPO="$repo" nohup "$here/install-release" >>"$HOME/.local/state/$NAME/hook.log" 2>&1 </dev/null &
+log=$HOME/.local/state/$NAME/hook.log
+if [ -x /usr/bin/perl ]; then
+  GIT_REPO="$repo" /usr/bin/perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV or die "exec: $!"' \
+    nohup "$here/install-release" >>"$log" 2>&1 </dev/null
+else
+  GIT_REPO="$repo" nohup "$here/install-release" >>"$log" 2>&1 </dev/null &
+fi
 exit 0
