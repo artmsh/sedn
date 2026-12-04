@@ -458,6 +458,42 @@ test "lenses: many removals in one collection" {
     try t("(delete (conditionally odd?))", ";; a\n1\n;; b\n2\n3\n", ";; a\n;; b\n2\n");
 }
 
+test "lenses: a delete through (+> ...) removes what each path named at the start" {
+    try t("(delete (+> [0] [1]))", "[0 1 2]", "[2]");
+    try t("(delete (+> [0] [0] (xth 0)))", "[0 1 2]", "[1 2]");
+    try t("(delete (+> [:a :b] [:a] [:c]))", "{:a {:b 1} :c 2}", "{}");
+    try t("(delete (+> (*> (select-entries [:a]) [0]) (*> each [1])))", "{:a 1 :b 2}", "{}");
+    try t("(delete (*> each [:b]))", "#{{:a 1 :b 1} {:a 1}}", "#{{:a 1}}");
+    try t("(delete (+> (only odd?) (only #{1 2})))", "[1 2 3 4]", "[4]");
+}
+
+test "lenses: keys and members equal as the reader reads them" {
+    try fails("(update (*> (select-entries [:a]) [0]) (put +1))", "{1 :keep :a 2}", "+1 would be a key of the map twice");
+    try fails("(update (*> (select-entries [\"a\"]) [0]) (put \"b\"))", "{\"a\" 1 \"\\u0062\" 2}", "would be a key of the map twice");
+    try t("(update (only #{2}) (put +1))", "#{1 2}", "#{1}");
+    try t("(update (only #{2}) (put 0x1))", "#{1 2}", "#{1}");
+    try t("(update all-keys (put #:db{:x 1}))", "{:a 2}", "{#:db{:x 1} 2}");
+    try t("(view [#:db{:x 1}])", "{#:db{:x 1} :a}", ":a\n");
+}
+
+test "lenses: symbol keys of a namespaced map" {
+    try t("(view all-keys)", "#:db{host 1 _/other 2}", "db/host\nother\n");
+    try t("(update all-keys (put db/host))", "#:db{:a 1}", "#:db{host 1}");
+    try t("(update all-keys (put host))", "#:db{:a 1}", "#:db{_/host 1}");
+    try t("(get-in [db/host])", "#:db{host 1}", "1\n");
+}
+
+test "lenses: an empty document stays for the ops after a lens" {
+    try t("(update it identity) (assoc-in [:a] 1)", "", "{:a 1}\n");
+    try t("(delete it) (assoc-in [:a] 1)", "", "{:a 1}\n");
+}
+
+test "lenses: numbers read exactly" {
+    try t("(view (only odd?))", "[3r10 2r11 017 0x10 4]", "3r10\n2r11\n017\n");
+    try t("(view (only zero?))", "[1E-400M 0.0 -0 0x0 -2/3 0/5]", "0.0\n-0\n0x0\n0/5\n");
+    try t("(view (only neg?))", "[1E-400M -0.0 -2/3 -1.5e3 -1E-400M]", "-2/3\n-1.5e3\n-1E-400M\n");
+}
+
 const Path = struct { text: []const u8, index: bool };
 
 /// Every path of f that a program can spell: map keys that are plain atoms and

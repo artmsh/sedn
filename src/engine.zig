@@ -242,6 +242,18 @@ fn symbolName(f: Form) ?[]const u8 {
     return if (t.tag == .symbol) t.text else null;
 }
 
+/// What a #:ns map qualifies: a keyword (its name after the colon) or a symbol.
+const QName = struct { name: []const u8, kw: bool };
+
+fn qnameOf(f: Form) ?QName {
+    const t = atomToken(f) orelse return null;
+    return switch (t.tag) {
+        .keyword => .{ .name = t.text[1..], .kw = true },
+        .symbol => .{ .name = t.text, .kw = false },
+        else => null,
+    };
+}
+
 fn keywordName(f: Form) ?[]const u8 {
     const t = atomToken(f) orelse return null;
     return if (t.tag == .keyword) t.text[1..] else null;
@@ -277,29 +289,77 @@ fn numText(f: Form) ?[]const u8 {
     return if (suffixed(f)) t.text[0 .. t.text.len - 1] else t.text;
 }
 
-/// A number as near a float as needed to compare it with zero: 1N, 0x1F,
-/// 2/3 and 1.5M included.
-fn numOf(f: Form) ?f64 {
-    const s = numText(f) orelse return null;
-    if (mem.findScalar(u8, s, '/')) |k| {
-        const n = std.fmt.parseFloat(f64, s[0..k]) catch return null;
-        const d = std.fmt.parseFloat(f64, s[k + 1 ..]) catch return null;
-        return n / d;
+/// An integer as EDN writes it, sign, N, 0x, 017 (octal) and 2r101 included;
+/// null past 128 bits.
+fn intText(text: []const u8) ?i128 {
+    var t = text;
+    var neg = false;
+    if (t.len > 0 and (t[0] == '+' or t[0] == '-')) {
+        neg = t[0] == '-';
+        t = t[1..];
     }
-    if (std.fmt.parseInt(i64, s, 0)) |v| return @floatFromInt(v) else |_| {}
-    return std.fmt.parseFloat(f64, s) catch null;
+    if (t.len > 1 and t[t.len - 1] == 'N') t = t[0 .. t.len - 1];
+    var base: u8 = 10;
+    if (mem.findAny(u8, t, "rR")) |k| {
+        base = std.fmt.parseInt(u8, t[0..k], 10) catch return null;
+        t = t[k + 1 ..];
+    } else if (t.len > 2 and t[0] == '0' and (t[1] == 'x' or t[1] == 'X')) {
+        base = 16;
+        t = t[2..];
+    } else if (t.len > 1 and t[0] == '0') {
+        base = 8;
+        t = t[1..];
+    }
+    if (base < 2 or base > 36) return null;
+    const v = std.fmt.parseInt(i128, t, base) catch return null;
+    return if (neg) -v else v;
+}
+
+fn intValue(f: Form) ?i128 {
+    const t = atomToken(f) orelse return null;
+    if (t.tag != .integer or ratio(f)) return null;
+    return intText(t.text);
+}
+
+/// -1, 0 or 1, exactly, for any number token: no conversion to a float, so
+/// 1E-400M is not zero.
+fn signOf(f: Form) ?i2 {
+    const t = atomToken(f) orelse return null;
+    if (t.tag != .integer and t.tag != .float) return null;
+    var s = t.text;
+    var neg = false;
+    if (s.len > 0 and (s[0] == '+' or s[0] == '-')) {
+        neg = s[0] == '-';
+        s = s[1..];
+    }
+    if (mem.findScalar(u8, s, '/')) |k| s = s[0..k];
+    var nonzero = false;
+    if (t.tag == .integer) {
+        if (intText(s)) |v| {
+            nonzero = v != 0;
+        } else for (s) |ch| {
+            if (ch >= '1' and ch <= '9') nonzero = true;
+        }
+    } else {
+        // The digits before the exponent decide.
+        const mant = s[0 .. mem.findAny(u8, s, "eE") orelse s.len];
+        for (mant) |ch| {
+            if (ch >= '1' and ch <= '9') nonzero = true;
+        }
+    }
+    if (!nonzero) return 0;
+    return if (neg) -1 else 1;
 }
 
 /// Whether an integer is odd; null for what is not an integer.
 fn oddOf(f: Form) ?bool {
     const t = atomToken(f) orelse return null;
     if (t.tag != .integer or ratio(f)) return null;
+    if (intText(t.text)) |v| return @mod(v, 2) == 1;
+    // Past 128 bits, in plain decimal: the last digit says.
     const s = numText(f).?;
-    if (std.fmt.parseInt(i64, s, 0)) |v| return @mod(v, 2) == 1 else |_| {}
-    // Past 64 bits, in decimal: the last digit says.
-    const last = s[s.len - 1];
-    if (last < '0' or last > '9') return null;
-    return (last - '0') % 2 == 1;
+    for (s) |ch| if ((ch < '0' or ch > '9') and ch != '-' and ch != '+') return null;
+    return (s[s.len - 1] - '0') % 2 == 1;
 }
 
 fn stringBody(f: Form) ?[]const u8 {
@@ -363,6 +423,13 @@ fn truthy(f: Form) bool {
 /// Item ranges a traversal removes, last first, for removeRanges.
 const Gone = std.ArrayList([2]u32);
 
+const Pending = struct { c: *Coll, r: [2]u32 };
+
+fn pendingLess(_: void, x: Pending, y: Pending) bool {
+    if (x.c != y.c) return @intFromPtr(x.c) < @intFromPtr(y.c);
+    return x.r[0] > y.r[0];
+}
+
 /// Whether x is orig turned into a Coll, unchanged: the same text, so the
 /// gaps around it need no repair.
 fn materializedFrom(x: Form, orig: Form) bool {
@@ -401,6 +468,11 @@ pub const Engine = struct {
     binds: []const Bind = &.{},
     /// Off under a lens op: a missing key or index is not there to change.
     create: bool = true,
+    /// Under a lens delete: removals wait here until the op is done, so each
+    /// path of a (+> ...) finds the indexes it was written for.
+    pending: ?*std.ArrayList(Pending) = null,
+    /// Under a lens delete: the sets written into, deduped after the removals.
+    sets: ?*std.ArrayList(*Coll) = null,
 
     fn fail(self: *Engine, comptime f: []const u8, args: anytype) Error {
         self.msg = try std.fmt.allocPrint(self.a, f, args);
@@ -618,7 +690,7 @@ pub const Engine = struct {
                 var x = Kids.of(a).?;
                 while (try x.next()) |k| : (n += 1) {
                     const v = (try x.next()) orelse return self.oddMap();
-                    const w = (try self.getKey(b, k)) orelse return false;
+                    const w = (try self.getKey(b, try self.qualified(nsOf(a), k))) orelse return false;
                     if (!try self.eql(v, w)) return false;
                 }
                 var y = Kids.of(b).?;
@@ -648,15 +720,16 @@ pub const Engine = struct {
         };
     }
 
-    /// Whether key names the map key cand, in a map whose plain keyword keys
-    /// the namespace ns qualifies (":a" inside "#:ns{...}" is :ns/a).
+    /// Whether key names the map key cand, in a map whose plain keyword and
+    /// symbol keys the namespace ns qualifies (":a" inside "#:ns{...}" is :ns/a).
     fn keyEql(self: *Engine, key: Form, cand: Form, ns: ?[]const u8) Error!bool {
-        if (ns) |n| if (keywordName(cand)) |name| {
-            const want = keywordName(key) orelse return false;
-            if (mem.startsWith(u8, name, "_/")) return mem.eql(u8, want, name[2..]);
-            if (mem.findScalar(u8, name, '/') == null) {
-                return want.len == n.len + 1 + name.len and mem.startsWith(u8, want, n) and
-                    want[n.len] == '/' and mem.endsWith(u8, want, name);
+        if (ns) |n| if (qnameOf(cand)) |c| {
+            const want = qnameOf(key) orelse return false;
+            if (want.kw != c.kw) return false;
+            if (mem.startsWith(u8, c.name, "_/")) return mem.eql(u8, want.name, c.name[2..]);
+            if (mem.findScalar(u8, c.name, '/') == null) {
+                return want.name.len == n.len + 1 + c.name.len and mem.startsWith(u8, want.name, n) and
+                    want.name[n.len] == '/' and mem.endsWith(u8, want.name, c.name);
             }
         };
         return self.eql(key, cand);
@@ -665,22 +738,25 @@ pub const Engine = struct {
     /// The key as it has to be written inside c to mean what it means outside.
     fn keyFor(self: *Engine, c: *const Coll, key: Form) Error!Form {
         const n = c.ns orelse return key;
-        const name = keywordName(key) orelse return key;
+        const q = qnameOf(key) orelse return key;
+        const colon: []const u8 = if (q.kw) ":" else "";
+        const name = q.name;
         if (name.len > n.len + 1 and mem.startsWith(u8, name, n) and name[n.len] == '/' and
             mem.findScalar(u8, name[n.len + 1 ..], '/') == null)
-            return self.atom(try self.cat(&.{ ":", name[n.len + 1 ..] }));
-        if (mem.findScalar(u8, name, '/') == null) return self.atom(try self.cat(&.{ ":_/", name }));
+            return self.atom(try self.cat(&.{ colon, name[n.len + 1 ..] }));
+        if (mem.findScalar(u8, name, '/') == null) return self.atom(try self.cat(&.{ colon, "_/", name }));
         return key;
     }
 
     /// A key of a map with namespace ns as it reads outside it: ":host" in
-    /// "#:db{...}" is :db/host, and ":_/x" is :x.
+    /// "#:db{...}" is :db/host, "host" is db/host, and ":_/x" is :x.
     fn qualified(self: *Engine, ns: ?[]const u8, key: Form) Error!Form {
         const n = ns orelse return key;
-        const name = keywordName(key) orelse return key;
-        if (mem.startsWith(u8, name, "_/")) return self.atom(try self.cat(&.{ ":", name[2..] }));
-        if (mem.findScalar(u8, name, '/') != null) return key;
-        return self.atom(try self.cat(&.{ ":", n, "/", name }));
+        const q = qnameOf(key) orelse return key;
+        const colon: []const u8 = if (q.kw) ":" else "";
+        if (mem.startsWith(u8, q.name, "_/")) return self.atom(try self.cat(&.{ colon, q.name[2..] }));
+        if (mem.findScalar(u8, q.name, '/') != null) return key;
+        return self.atom(try self.cat(&.{ colon, n, "/", q.name }));
     }
 
     fn intAtom(self: *Engine, n: anytype) Error!Form {
@@ -1007,6 +1083,7 @@ pub const Engine = struct {
         }
         mem.reverse([2]u32, gone.items);
         try self.removeRanges(c, gone.items);
+        if (doc_mod.describe(self.a, try self.textOf(.{ .coll = c }), false)) |why| return self.fail("the set would not read back: {s}", .{why});
     }
 
     /// Fails when two keys of map c read the same, which a rename can make.
@@ -1019,15 +1096,29 @@ pub const Engine = struct {
             const f = try self.qualified(c.ns, c.items.items[vi[k]].form);
             if (try self.seenBefore(&atoms, &colls, f)) return self.fail("{s} would be a key of the map twice", .{try self.textOf(f)});
         }
+        // The reader has the last word on what is equal.
+        if (doc_mod.describe(self.a, try self.textOf(.{ .coll = c }), false)) |why| return self.fail("the keys would not read back: {s}", .{why});
     }
 
-    /// Whether a form equal to f was seen already; records f. Atoms go by
-    /// their tags and spelling, which is what eql compares for them.
+    /// What an atom reads as, for telling equal ones apart the way the reader
+    /// does: an integer by its value (1, +1, 1N and 0x1 are one), a float by
+    /// its value, a string by its characters, the rest by tags and spelling.
+    fn atomKey(self: *Engine, f: Form) Error![]const u8 {
+        const tags = try self.tagsOf(f);
+        if (tags.len == 0) if (atomToken(f)) |t| switch (t.tag) {
+            .integer => if (intValue(f)) |v| return std.fmt.allocPrint(self.a, "i\x00{d}", .{v}),
+            .float => if (!suffixed(f)) {
+                if (std.fmt.parseFloat(f64, t.text)) |v| return std.fmt.allocPrint(self.a, "f\x00{d}", .{v}) else |_| {}
+            },
+            .string => if (reader.parser.Parser.unescape(self.a, t.text[1 .. t.text.len - 1])) |u| return self.cat(&.{ "s\x00", u }) else |_| {},
+            else => {},
+        };
+        return self.cat(&.{ tags, "\x00", atomText(f) });
+    }
+
+    /// Whether a form equal to f was seen already; records f.
     fn seenBefore(self: *Engine, atoms: *std.StringHashMapUnmanaged(void), colls: *std.ArrayList(Form), f: Form) Error!bool {
-        if (kindOf(f) == .atom) {
-            const key = try self.cat(&.{ try self.tagsOf(f), "\x00", atomText(f) });
-            return (try atoms.getOrPut(self.a, key)).found_existing;
-        }
+        if (kindOf(f) == .atom) return (try atoms.getOrPut(self.a, try self.atomKey(f))).found_existing;
         for (colls.items) |g| {
             if (try self.eql(f, g)) return true;
         }
@@ -1112,7 +1203,7 @@ pub const Engine = struct {
         }
         try self.removeRanges(c, gone.items);
         if (renamed) try self.checkKeys(c);
-        if (c.kind == .set) try self.dedupe(c);
+        if (c.kind == .set and vi.len > 0) try self.settle(c);
         return .keep;
     }
 
@@ -1127,10 +1218,27 @@ pub const Engine = struct {
         const key: Form = if (ki != null) try self.qualified(c.ns, raw) else try self.intAtom(n);
         const val = c.items.items[vidx].form;
         var pair = try self.seqOf(.vector, &.{ key, val });
+        const pc = pair.coll;
         const range: [2]u32 = .{ @intCast(ki orelse vidx), @intCast(vidx) };
+        const mark = if (self.pending) |p| p.items.len else 0;
         if (try self.transform(&pair, rest, leaf) == .delete) {
-            try gone.append(self.a, range);
+            try self.drop(c, range, gone);
             return false;
+        }
+        if (self.pending) |p| {
+            // A removal of the key or the value waits like the rest, as the entry's.
+            var hit = false;
+            var k = mark;
+            while (k < p.items.len) {
+                if (p.items[k].c == pc) {
+                    _ = p.swapRemove(k);
+                    hit = true;
+                } else k += 1;
+            }
+            if (hit) {
+                try self.drop(c, range, gone);
+                return false;
+            }
         }
         const bad = "an entry is a [key value] vector, not {s}";
         if (kindOf(pair) != .vector) return self.fail(bad, .{try self.textOf(pair)});
@@ -1139,7 +1247,7 @@ pub const Engine = struct {
         const nv = try it.next();
         if (nv == null or (try it.next()) != null) {
             if (leaf == .delete and nv == null) {
-                try gone.append(self.a, range);
+                try self.drop(c, range, gone);
                 return false;
             }
             return self.fail(bad, .{try self.textOf(pair)});
@@ -1148,8 +1256,8 @@ pub const Engine = struct {
         if (!same(nk.?, key) and !try self.eql(nk.?, key)) {
             const i = ki orelse return self.fail("indexed: the index of an element cannot change", .{});
             const stored = try self.keyFor(c, nk.?);
-            if (!try self.eql(try self.qualified(c.ns, stored), nk.?))
-                return self.fail("{s} cannot be written as a key of this #:{s} map", .{ try self.textOf(nk.?), c.ns.? });
+            if (c.ns) |ns| if (!try self.eql(try self.qualified(ns, stored), nk.?))
+                return self.fail("{s} cannot be written as a key of this #:{s} map", .{ try self.textOf(nk.?), ns });
             c.items.items[i].form = stored;
             if (!materializedFrom(stored, raw)) fixGaps(c, i);
             moved = true;
@@ -1194,6 +1302,7 @@ pub const Engine = struct {
             .wildcard, .match => {
                 // Backwards, so the removals come last first.
                 var gone: Gone = .empty;
+                var hit = false;
                 var k = vi.len / stride;
                 while (k > 0) {
                     k -= 1;
@@ -1201,9 +1310,10 @@ pub const Engine = struct {
                     const vidx = vi[k * stride + stride - 1];
                     if (cls == .match and !try self.matches(c.items.items[vidx].form, seg)) continue;
                     try self.applyAt(c, first, vidx, rest, leaf, &gone);
+                    hit = true;
                 }
                 try self.removeRanges(c, gone.items);
-                if (c.kind == .set) try self.dedupe(c);
+                if (c.kind == .set and hit) try self.settle(c);
             },
             .key => {
                 var k: usize = 0;
@@ -1239,7 +1349,7 @@ pub const Engine = struct {
                     if (!self.create) {
                         // A lens writes a member in place; the set keeps one of equal ones.
                         try self.applyAt(c, vidx, vidx, rest, leaf, null);
-                        try self.dedupe(c);
+                        try self.settle(c);
                         return .keep;
                     }
                     if (leaf != .delete or rest.len != 0)
@@ -1253,13 +1363,47 @@ pub const Engine = struct {
         return .keep;
     }
 
+    /// Removes items r of c: when the lens delete is done if one is running,
+    /// else with the rest of gone when there is one, else now.
+    fn drop(self: *Engine, c: *Coll, r: [2]u32, gone: ?*Gone) Error!void {
+        if (self.pending) |p| return p.append(self.a, .{ .c = c, .r = r });
+        if (gone) |g| return g.append(self.a, r);
+        return self.removeRange(c, r[0], r[1]);
+    }
+
+    /// After a write into the members of set c: keep one of equal members,
+    /// now or once a lens delete has made its removals.
+    fn settle(self: *Engine, c: *Coll) Error!void {
+        if (self.sets) |s| return s.append(self.a, c);
+        return self.dedupe(c);
+    }
+
+    /// Makes the removals a lens delete collected, collection by collection,
+    /// then dedupes the sets it wrote into, inner ones first.
+    fn sweep(self: *Engine, pend: []Pending, sets: []const *Coll) Error!void {
+        mem.sort(Pending, pend, {}, pendingLess);
+        var ranges: Gone = .empty;
+        var i: usize = 0;
+        while (i < pend.len) {
+            const c = pend[i].c;
+            ranges.clearRetainingCapacity();
+            while (i < pend.len and pend[i].c == c) : (i += 1) {
+                // Two paths of a (+> ...) can name one entry.
+                if (ranges.items.len > 0 and ranges.items[ranges.items.len - 1][0] == pend[i].r[0]) continue;
+                try ranges.append(self.a, pend[i].r);
+            }
+            try self.removeRanges(c, ranges.items);
+        }
+        for (sets) |c| try self.dedupe(c);
+    }
+
     /// transform on the value at item vidx of c, whose entry starts at item
-    /// first. A removal goes to gone when there is one, for removeRanges.
+    /// first. A removal goes through drop.
     fn applyAt(self: *Engine, c: *Coll, first: usize, vidx: usize, rest: []const Step, leaf: Leaf, gone: ?*Gone) Error!void {
         switch (try self.transform(&c.items.items[vidx].form, rest, leaf)) {
             .keep => {},
             .replaced => fixGaps(c, vidx),
-            .delete => if (gone) |g| try g.append(self.a, .{ @intCast(first), @intCast(vidx) }) else try self.removeRange(c, first, vidx),
+            .delete => try self.drop(c, .{ @intCast(first), @intCast(vidx) }, gone),
         }
     }
 
@@ -1650,7 +1794,7 @@ pub const Engine = struct {
                 return odd == (n == .@"odd?");
             },
             .@"pos?", .@"neg?", .@"zero?" => {
-                const x = numOf(f) orelse return self.fail("{t} takes a number, not {s}", .{ n, try self.textOf(f) });
+                const x = signOf(f) orelse return self.fail("{t} takes a number, not {s}", .{ n, try self.textOf(f) });
                 return switch (n) {
                     .@"pos?" => x > 0,
                     .@"neg?" => x < 0,
@@ -1775,10 +1919,25 @@ pub const Engine = struct {
                         for (cur.items) |*x| x.* = try self.clone(x.*);
                         shared = false;
                     }
+                    var pend: std.ArrayList(Pending) = .empty;
+                    var sets: std.ArrayList(*Coll) = .empty;
+                    if (op.lens and op.kind == .delete) {
+                        self.pending = &pend;
+                        self.sets = &sets;
+                    }
+                    defer {
+                        self.pending = null;
+                        self.sets = null;
+                    }
                     var kept: usize = 0;
                     for (cur.items) |*slot| {
-                        // The placeholder of an empty document is no focus for a lens.
-                        if (op.lens and slot.* == .none) continue;
+                        // The placeholder of an empty document is no focus for a
+                        // lens, and stays for the ops after it.
+                        if (op.lens and slot.* == .none) {
+                            cur.items[kept] = slot.*;
+                            kept += 1;
+                            continue;
+                        }
                         switch (try self.transform(slot, op.path, leaf)) {
                             .keep => {},
                             .replaced => outcome = .replaced,
@@ -1791,6 +1950,11 @@ pub const Engine = struct {
                         kept += 1;
                     }
                     cur.shrinkRetainingCapacity(kept);
+                    if (self.pending != null) {
+                        self.pending = null;
+                        self.sets = null;
+                        try self.sweep(pend.items, sets.items);
+                    }
                 },
             }
         }
