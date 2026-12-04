@@ -47,6 +47,31 @@ const usage =
     \\conj appends to a vector, adds to a set, prepends to a list, and on nothing makes a
     \\vector. sort orders elements, or map entries by key.
     \\
+    \\Lenses, after traversy (github.com/ctford/traversy), change what is there and
+    \\create nothing: a missing key or index is not a focus.
+    \\
+    \\  (view LENS)                 print each focus, one per line; exit 1 when there is none
+    \\  (view-single LENS)          the same, and an error unless there is exactly one
+    \\  (update LENS F ARG...)      replace each focus with (F it ARG...)
+    \\  (update LENS (F ARG...))    the same; (put V) as F sets each focus to V
+    \\  (delete LENS)               remove each focus; a focus that is a whole top-level
+    \\                              form leaves the document, and later ops do not see it
+    \\
+    \\LENS is one of:
+    \\  it  nothing  each  all-entries  all-values  all-keys  indexed  maybe
+    \\  (in PATH)  (in PATH NOT-FOUND)  (xth N)  (xth N NOT-FOUND)  [PATH...] as (in [PATH...])
+    \\  (only P)  (conditionally P)  (select-entries KEYS)
+    \\  (*> LENS...)  (combine A B)   one inside the other
+    \\  (+> LENS...)  (both A B)      side by side: view gives both, update changes both
+    \\each takes the entries of a map as [key value] vectors (a new key renames the entry,
+    \\and is an error when the map has that key already) and indexed the elements of a
+    \\sequence as [index element]. NOT-FOUND is what view gives where PATH names nothing.
+    \\P is a keyword (its value is truthy), a set (one of its members), {:k v ...} (a map
+    \\with these entries), (complement P), (every-pred P...), (some-fn P...), or one of
+    \\  nil? some? true? false? boolean? string? keyword? symbol? number? integer? int?
+    \\  float? double? map? vector? list? seq? set? coll? empty? not-empty odd? even?
+    \\  pos? neg? zero? identity
+    \\
     \\$NAME in a program stands for the value bound with --arg NAME TEXT (a string, quoted
     \\and escaped for you) or --edn NAME EDN (any form).
     \\
@@ -64,8 +89,12 @@ const usage =
     \\  sedn -i '(dissoc-in [:hooks {:id :lint}])' agents.edn
     \\  sedn -r '(get-in [:hooks {:event :PreToolUse} :command])' agents.edn
     \\  sedn -i --arg cmd "$HOME/bin/x --flag" '(assoc-in [:hooks 0 :command] $cmd)' agents.edn
+    \\  sedn '(view (*> [:hooks] each (in [:id])))' agents.edn
+    \\  sedn -i '(update (*> [:hooks] (only (complement :on))) assoc :on true)' agents.edn
+    \\  sedn -i '(update (*> [:deps] all-keys (conditionally #{foo/bar})) (put foo/baz))' deps.edn
     \\
-    \\Exit status: 0 done, 1 get-in selected nothing or --check found a bad file, 2 error.
+    \\Exit status: 0 done, 1 get-in or view selected nothing or --check found a bad file,
+    \\2 error.
     \\
 ;
 
@@ -281,7 +310,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         error.Fail => die("{s}", .{eng.msg}),
         else => die("program: {t}", .{e}),
     };
-    if (in_place and prog.narrows) die("-i with get-in would replace the file with what it selects; drop one of them", .{});
+    if (in_place and prog.narrows) die("-i with get-in or view would replace the file with what it selects; drop one of them", .{});
 
     var selected: usize = 0;
     var stdout: engine_mod.Out = .{};

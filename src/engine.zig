@@ -93,12 +93,55 @@ pub const Out = struct {
 
 pub const Fn = enum { identity, assoc, dissoc, conj, into, merge, inc, dec, @"+", @"-", @"*", str, not, sort, keys, vals, count, first, last };
 
+/// A predicate of a lens: (conditionally P), (only P).
+pub const Named = enum { @"nil?", @"some?", @"true?", @"false?", @"boolean?", @"string?", @"keyword?", @"symbol?", @"number?", @"integer?", @"int?", @"float?", @"double?", @"map?", @"vector?", @"list?", @"seq?", @"set?", @"coll?", @"empty?", @"not-empty", @"odd?", @"even?", @"pos?", @"neg?", @"zero?", identity };
+
+pub const Pred = union(enum) {
+    named: Named,
+    /// :k: a map whose value at :k is truthy, or a set holding :k.
+    key: Form,
+    /// #{...}: one of the members.
+    member: Form,
+    /// {:k v ...}: a map holding these entries, as in a path.
+    match: Form,
+    /// select-entries: a [k v] whose k is an element of this collection.
+    first_in: Form,
+    not: *const Pred,
+    all: []const Pred,
+    any: []const Pred,
+};
+
+/// One step of a path. A PATH vector is all .seg; lenses add the rest.
+pub const Step = union(enum) {
+    /// A PATH segment: a key, an index, *, a {:k v} selector or a set member.
+    seg: Form,
+    /// Every element; every entry of a map, as a [key value] vector.
+    each,
+    /// Every element of a sequence as an [index element] vector.
+    indexed,
+    /// The element at an index, whatever the collection.
+    nth: i64,
+    /// The focus itself when the predicate holds.
+    when: *const Pred,
+    /// (in PATH NF), (xth N NF): what path names, or nf when it names nothing.
+    /// A write goes to what is there only.
+    default: struct { path: []const Step, nf: Form },
+};
+
+/// The alternatives of a lens, each a path: (+> a b) is two.
+pub const Lens = []const []const Step;
+
 pub const Op = struct {
     kind: enum { get, set, call, delete },
-    path: []const Form,
+    /// Each in turn; more than one only from (+> ...) or (both ...).
+    paths: Lens,
     value: Form = .none,
     f: Fn = .identity,
     args: []const Form = &.{},
+    /// A lens op: it changes what its lens focuses on and creates nothing.
+    lens: bool = false,
+    /// view-single: exactly one focus.
+    single: bool = false,
 };
 
 pub const Program = struct {
@@ -260,6 +303,21 @@ pub const Kids = union(enum) {
     }
 };
 
+/// Whether a and b are the one form, not two equal ones.
+fn same(a: Form, b: Form) bool {
+    return switch (a) {
+        .none => b == .none,
+        .src => |x| b == .src and b.src.doc == x.doc and b.src.tok == x.tok and b.src.end == x.end,
+        .coll => |x| b == .coll and b.coll == x,
+    };
+}
+
+fn truthy(f: Form) bool {
+    if (f == .none) return false;
+    const t = atomToken(f) orelse return true;
+    return t.tag != .kw_nil and t.tag != .kw_false;
+}
+
 const blank_chars = " \t\r\n,";
 
 fn hasNl(s: []const u8) bool {
@@ -286,6 +344,8 @@ pub const Engine = struct {
     /// What went wrong, after error.Fail.
     msg: []const u8 = "",
     binds: []const Bind = &.{},
+    /// Off under a lens op: a missing key or index is not there to change.
+    create: bool = true,
 
     fn fail(self: *Engine, comptime f: []const u8, args: anytype) Error {
         self.msg = try std.fmt.allocPrint(self.a, f, args);
@@ -544,6 +604,20 @@ pub const Engine = struct {
         return key;
     }
 
+    /// A key of a map with namespace ns as it reads outside it: ":host" in
+    /// "#:db{...}" is :db/host, and ":_/x" is :x.
+    fn qualified(self: *Engine, ns: ?[]const u8, key: Form) Error!Form {
+        const n = ns orelse return key;
+        const name = keywordName(key) orelse return key;
+        if (mem.startsWith(u8, name, "_/")) return self.atom(try self.cat(&.{ ":", name[2..] }));
+        if (mem.findScalar(u8, name, '/') != null) return key;
+        return self.atom(try self.cat(&.{ ":", n, "/", name }));
+    }
+
+    fn intAtom(self: *Engine, n: anytype) Error!Form {
+        return self.atom(try std.fmt.allocPrint(self.a, "{d}", .{n}));
+    }
+
     fn getKey(self: *Engine, map: Form, key: Form) Error!?Form {
         var it = Kids.of(map) orelse return null;
         const ns = nsOf(map);
@@ -585,17 +659,71 @@ pub const Engine = struct {
 
     /// Appends what path selects under f. Reads only: nothing is materialized.
     /// O(the siblings passed on the way to each match).
-    pub fn select(self: *Engine, f: Form, path: []const Form, out: *std.ArrayList(Form)) Error!void {
+    pub fn select(self: *Engine, f: Form, path: []const Step, out: *std.ArrayList(Form)) Error!void {
         if (path.len == 0) {
             if (f != .none) try out.append(self.a, f);
             return;
         }
+        const rest = path[1..];
+        switch (path[0]) {
+            .seg => |seg| return self.selectSeg(f, seg, rest, out),
+            .when => |p| if (try self.holds(p, f)) try self.select(f, rest, out),
+            .default => |d| {
+                var found: std.ArrayList(Form) = .empty;
+                try self.select(f, d.path, &found);
+                if (found.items.len == 0) return self.select(d.nf, rest, out);
+                for (found.items) |x| try self.select(x, rest, out);
+            },
+            .each, .indexed, .nth => {
+                const kind = kindOf(f);
+                if (kind == .atom) return;
+                var it = Kids.of(f).?;
+                switch (path[0]) {
+                    .each => if (kind == .map) {
+                        const ns = nsOf(f);
+                        while (try it.next()) |k| {
+                            const v = (try it.next()) orelse return self.oddMap();
+                            try self.select(try self.seqOf(.vector, &.{ try self.qualified(ns, k), v }), rest, out);
+                        }
+                    } else {
+                        while (try it.next()) |v| try self.select(v, rest, out);
+                    },
+                    .indexed => {
+                        if (kind == .map) return self.fail("indexed takes a sequence, not a map", .{});
+                        var n: usize = 0;
+                        while (try it.next()) |v| : (n += 1) {
+                            try self.select(try self.seqOf(.vector, &.{ try self.intAtom(n), v }), rest, out);
+                        }
+                    },
+                    .nth => |n| {
+                        if (kind == .map) return self.fail("xth takes a sequence, not a map", .{});
+                        var idx = n;
+                        if (idx < 0) {
+                            var counter = Kids.of(f).?;
+                            while (try counter.next()) |_| idx += 1;
+                            if (idx < 0) return;
+                        }
+                        var i: i64 = 0;
+                        while (try it.next()) |v| : (i += 1) {
+                            if (i == idx) return self.select(v, rest, out);
+                        }
+                    },
+                    else => unreachable,
+                }
+            },
+        }
+    }
+
+    fn selectSeg(self: *Engine, f: Form, seg: Form, rest: []const Step, out: *std.ArrayList(Form)) Error!void {
         const kind = kindOf(f);
         if (kind == .atom) return;
-        const seg = path[0];
-        const rest = path[1..];
         var it = Kids.of(f).?;
-        switch (try self.classify(seg, kind)) {
+        const cls = self.classify(seg, kind) catch |e| {
+            // A lens over what is not there names nothing.
+            if (e == error.Fail and !self.create) return;
+            return e;
+        };
+        switch (cls) {
             .wildcard => if (kind == .map) {
                 while (try it.next()) |_| {
                     const v = (try it.next()) orelse return self.oddMap();
@@ -757,24 +885,113 @@ pub const Engine = struct {
         }
     }
 
-    /// Applies leaf to what path names under slot, creating the maps a missing
-    /// key needs, as assoc-in does. O(the children of each collection on the path).
-    fn transform(self: *Engine, slot: *Form, path: []const Form, leaf: Leaf) Error!Outcome {
+    /// Applies leaf to what path names under slot. A PATH op creates the maps a
+    /// missing key needs, as assoc-in does; a lens op (create off) changes only
+    /// what is there. O(the children of each collection on the path).
+    fn transform(self: *Engine, slot: *Form, path: []const Step, leaf: Leaf) Error!Outcome {
         if (path.len == 0) switch (leaf) {
             .set => |v| {
                 slot.* = v;
                 return .replaced;
             },
             .call => |call_| {
+                // What the function does (assoc, conj) creates what it needs.
+                const saved = self.create;
+                self.create = true;
+                defer self.create = saved;
                 try self.call(call_.f, slot, call_.args);
                 return .replaced;
             },
             .delete => return .delete,
         };
-        const seg = path[0];
         const rest = path[1..];
+        switch (path[0]) {
+            .seg => |seg| return self.transformSeg(slot, seg, rest, leaf),
+            .when => |p| return if (try self.holds(p, slot.*)) self.transform(slot, rest, leaf) else .keep,
+            .default => |d| return self.transform(slot, try mem.concat(self.a, Step, &.{ d.path, rest }), leaf),
+            .each, .indexed, .nth => {},
+        }
+        if (isNil(slot.*) or kindOf(slot.*) == .atom) return .keep;
+        const c = try self.materialize(slot);
+        const vi = try self.vals(c);
+        // Backwards: a removal leaves the indexes before it valid.
+        switch (path[0]) {
+            .each => if (c.kind == .map) {
+                if (vi.len % 2 != 0) return self.oddMap();
+                var k = vi.len / 2;
+                while (k > 0) {
+                    k -= 1;
+                    try self.applyPair(c, vi[2 * k], 0, vi[2 * k + 1], rest, leaf);
+                }
+            } else {
+                var k = vi.len;
+                while (k > 0) {
+                    k -= 1;
+                    try self.applyAt(c, vi[k], vi[k], rest, leaf);
+                }
+            },
+            .indexed => {
+                if (c.kind == .map) return self.fail("indexed takes a sequence, not a map", .{});
+                var k = vi.len;
+                while (k > 0) {
+                    k -= 1;
+                    try self.applyPair(c, null, k, vi[k], rest, leaf);
+                }
+            },
+            .nth => |n| {
+                if (c.kind == .map) return self.fail("xth takes a sequence, not a map", .{});
+                const count: i64 = @intCast(vi.len);
+                const idx = if (n < 0) n + count else n;
+                if (idx >= 0 and idx < count) {
+                    const vidx = vi[@intCast(idx)];
+                    try self.applyAt(c, vidx, vidx, rest, leaf);
+                }
+            },
+            else => unreachable,
+        }
+        return .keep;
+    }
+
+    /// transform through a [key value] focus: the entry of map c whose key is
+    /// item ki, or (ki null) element vidx of a sequence as [n element]. What
+    /// comes back is written to the entry: a new key renames it, and a pair a
+    /// delete left short removes it. The index of an element cannot change.
+    fn applyPair(self: *Engine, c: *Coll, ki: ?usize, n: usize, vidx: usize, rest: []const Step, leaf: Leaf) Error!void {
+        const key: Form = if (ki) |i| try self.qualified(c.ns, c.items.items[i].form) else try self.intAtom(n);
+        const val = c.items.items[vidx].form;
+        var pair = try self.seqOf(.vector, &.{ key, val });
+        const first = ki orelse vidx;
+        if (try self.transform(&pair, rest, leaf) == .delete) return self.removeRange(c, first, vidx);
+        const bad = "an entry is a [key value] vector, not {s}";
+        if (kindOf(pair) != .vector) return self.fail(bad, .{try self.textOf(pair)});
+        var it = Kids.of(pair).?;
+        const nk = try it.next();
+        const nv = try it.next();
+        if (nv == null or (try it.next()) != null) {
+            if (leaf == .delete and nv == null) return self.removeRange(c, first, vidx);
+            return self.fail(bad, .{try self.textOf(pair)});
+        }
+        if (!same(nk.?, key) and !try self.eql(nk.?, key)) {
+            const i = ki orelse return self.fail("indexed: the index of an element cannot change", .{});
+            const vals_ = try self.vals(c);
+            var k: usize = 0;
+            while (k < vals_.len) : (k += 2) {
+                if (vals_[k] != i and try self.keyEql(nk.?, c.items.items[vals_[k]].form, c.ns))
+                    return self.fail("{s} is a key of the map already", .{try self.textOf(nk.?)});
+            }
+            c.items.items[i].form = try self.keyFor(c, nk.?);
+            fixGaps(c, i);
+        }
+        if (!same(nv.?, val)) {
+            c.items.items[vidx].form = nv.?;
+            fixGaps(c, vidx);
+        }
+    }
+
+    /// transform where the next step is a PATH segment.
+    fn transformSeg(self: *Engine, slot: *Form, seg: Form, rest: []const Step, leaf: Leaf) Error!Outcome {
         if (isNil(slot.*)) {
-            if (leaf == .delete or isSymbol(seg, "*")) return .keep;
+            if (leaf == .delete or !self.create or isSymbol(seg, "*")) return .keep;
             var v: Form = .none;
             _ = try self.transform(&v, rest, leaf);
             if (v == .none) return .keep;
@@ -784,15 +1001,18 @@ pub const Engine = struct {
             return .replaced;
         }
         if (kindOf(slot.*) == .atom) {
-            // Nothing under an atom to remove.
-            if (leaf == .delete) return .keep;
+            // Nothing under an atom to remove, or for a lens to change.
+            if (leaf == .delete or !self.create) return .keep;
             return self.fail("cannot look up {s} in {s}: not a collection", .{ try self.textOf(seg), try self.textOf(slot.*) });
         }
         const c = try self.materialize(slot);
         const vi = try self.vals(c);
         const stride: usize = if (c.kind == .map) 2 else 1;
         if (vi.len % stride != 0) return self.oddMap();
-        const cls = try self.classify(seg, c.kind);
+        const cls = self.classify(seg, c.kind) catch |e| {
+            if (e == error.Fail and !self.create) return .keep;
+            return e;
+        };
         switch (cls) {
             .wildcard, .match => {
                 // Backwards: a removal leaves the indexes before it valid.
@@ -812,7 +1032,7 @@ pub const Engine = struct {
                     try self.applyAt(c, vi[k], vi[k + 1], rest, leaf);
                     return .keep;
                 }
-                if (leaf == .delete) return .keep;
+                if (leaf == .delete or !self.create) return .keep;
                 var v: Form = .none;
                 _ = try self.transform(&v, rest, leaf);
                 if (v != .none) try self.appendEntry(c, &.{ try self.keyFor(c, seg), v });
@@ -823,8 +1043,8 @@ pub const Engine = struct {
                 if (idx >= 0 and idx < count) {
                     const vidx = vi[@intCast(idx)];
                     try self.applyAt(c, vidx, vidx, rest, leaf);
-                } else if (leaf == .delete) {
-                    // Nothing there to remove.
+                } else if (leaf == .delete or !self.create) {
+                    // Nothing there to remove or change.
                 } else if (idx == count) {
                     var v: Form = .none;
                     _ = try self.transform(&v, rest, leaf);
@@ -841,14 +1061,14 @@ pub const Engine = struct {
                     try self.removeRange(c, vidx, vidx);
                     return .keep;
                 }
-                if (leaf != .delete) return self.fail("{s} is not in the set", .{try self.textOf(seg)});
+                if (leaf != .delete and self.create) return self.fail("{s} is not in the set", .{try self.textOf(seg)});
             },
         }
         return .keep;
     }
 
     /// transform on the value at item vidx of c, whose entry starts at item first.
-    fn applyAt(self: *Engine, c: *Coll, first: usize, vidx: usize, rest: []const Form, leaf: Leaf) Error!void {
+    fn applyAt(self: *Engine, c: *Coll, first: usize, vidx: usize, rest: []const Step, leaf: Leaf) Error!void {
         switch (try self.transform(&c.items.items[vidx].form, rest, leaf)) {
             .keep => {},
             .replaced => fixGaps(c, vidx),
@@ -857,7 +1077,8 @@ pub const Engine = struct {
     }
 
     fn one(self: *Engine, slot: *Form, key: *const Form, leaf: Leaf) Error!void {
-        _ = try self.transform(slot, key[0..1], leaf);
+        const path = [1]Step{.{ .seg = key.* }};
+        _ = try self.transform(slot, &path, leaf);
     }
 
     fn mergeMap(self: *Engine, slot: *Form, m: Form) Error!void {
@@ -1077,12 +1298,205 @@ pub const Engine = struct {
         return copy;
     }
 
-    fn pathOf(self: *Engine, f: Form) Error![]const Form {
+    fn pathOf(self: *Engine, f: Form) Error![]const Step {
         if (kindOf(f) != .vector) return self.fail("a path is a vector, not {s}", .{try self.textOf(f)});
+        var list: std.ArrayList(Step) = .empty;
+        var it = Kids.of(f).?;
+        while (try it.next()) |x| try list.append(self.a, .{ .seg = x });
+        return list.items;
+    }
+
+    fn only(self: *Engine, path: []const Step) Error!Lens {
+        const l = try self.a.alloc([]const Step, 1);
+        l[0] = path;
+        return l;
+    }
+
+    fn steps(self: *Engine, path: []const Step) Error!Lens {
+        return self.only(try self.a.dupe(Step, path));
+    }
+
+    /// Every path of x followed by every path of y: (combine x y).
+    fn combine(self: *Engine, x: Lens, y: Lens) Error!Lens {
+        const l = try self.a.alloc([]const Step, x.len * y.len);
+        for (x, 0..) |p, i| {
+            for (y, 0..) |q, j| l[i * y.len + j] = try mem.concat(self.a, Step, &.{ p, q });
+        }
+        return l;
+    }
+
+    fn formsOf(self: *Engine, f: Form) Error![]const Form {
         var list: std.ArrayList(Form) = .empty;
         var it = Kids.of(f).?;
         while (try it.next()) |x| try list.append(self.a, x);
         return list.items;
+    }
+
+    /// A lens form as the paths it walks. The names are traversy's
+    /// (github.com/ctford/traversy); a vector is (in VECTOR).
+    fn lensOf(self: *Engine, f: Form) Error!Lens {
+        if (kindOf(f) == .vector) return self.only(try self.pathOf(f));
+        if (symbolName(f)) |name| {
+            if (mem.eql(u8, name, "it")) return self.only(&.{});
+            if (mem.eql(u8, name, "nothing")) return &.{};
+            if (mem.eql(u8, name, "each") or mem.eql(u8, name, "all-entries")) return self.steps(&.{.each});
+            if (mem.eql(u8, name, "all-values")) return self.steps(&.{ .each, .{ .seg = try self.intAtom(1) } });
+            if (mem.eql(u8, name, "all-keys")) return self.steps(&.{ .each, .{ .seg = try self.intAtom(0) } });
+            if (mem.eql(u8, name, "indexed")) return self.steps(&.{.indexed});
+            if (mem.eql(u8, name, "maybe")) {
+                const p = try self.a.create(Pred);
+                p.* = .{ .named = .@"some?" };
+                return self.steps(&.{.{ .when = p }});
+            }
+            return self.fail("no lens {s} (see sedn --help)", .{name});
+        }
+        if (kindOf(f) != .list) return self.fail("{s} is not a lens (see sedn --help)", .{try self.textOf(f)});
+        const all = try self.formsOf(f);
+        if (all.len == 0) return self.fail("() is not a lens", .{});
+        const name = symbolName(all[0]) orelse return self.fail("{s} is not a lens (see sedn --help)", .{try self.textOf(f)});
+        const r = all[1..];
+        if (mem.eql(u8, name, "in") or mem.eql(u8, name, "xth")) {
+            if (r.len < 1 or r.len > 2) return self.fail("({s} {s} [NOT-FOUND]) takes one or two forms", .{ name, if (name[0] == 'i') "PATH" else "N" });
+            const path: []const Step = if (name[0] == 'i') try self.pathOf(r[0]) else try self.a.dupe(Step, &.{.{
+                .nth = intOf(r[0]) orelse return self.fail("xth takes an index, not {s}", .{try self.textOf(r[0])}),
+            }});
+            if (r.len == 1) return self.only(path);
+            return self.steps(&.{.{ .default = .{ .path = path, .nf = r[1] } }});
+        }
+        if (mem.eql(u8, name, "conditionally") or mem.eql(u8, name, "only") or mem.eql(u8, name, "select-entries")) {
+            if (r.len != 1) return self.fail("{s} takes one form", .{name});
+            var p: *const Pred = undefined;
+            if (name[0] == 's') {
+                const k = kindOf(r[0]);
+                if (k != .vector and k != .list and k != .set) return self.fail("select-entries takes a collection of keys, not {s}", .{try self.textOf(r[0])});
+                const q = try self.a.create(Pred);
+                q.* = .{ .first_in = r[0] };
+                p = q;
+            } else p = try self.predOf(r[0]);
+            if (name[0] == 'c') return self.steps(&.{.{ .when = p }});
+            return self.steps(&.{ .each, .{ .when = p } });
+        }
+        const seq = mem.eql(u8, name, "combine") or mem.eql(u8, name, "*>");
+        const par = mem.eql(u8, name, "both") or mem.eql(u8, name, "+>");
+        if (seq or par) {
+            if (name.len > 2 and r.len != 2) return self.fail("{s} takes two lenses", .{name});
+            var acc: Lens = if (seq) try self.only(&.{}) else &.{};
+            for (r) |x| {
+                const l = try self.lensOf(x);
+                acc = if (seq) try self.combine(acc, l) else try mem.concat(self.a, []const Step, &.{ acc, l });
+            }
+            return acc;
+        }
+        return self.fail("no lens {s} (see sedn --help)", .{name});
+    }
+
+    /// A predicate form: a keyword, a set, a {:k v} selector, a named
+    /// predicate, or complement, every-pred, some-fn of those.
+    fn predOf(self: *Engine, f: Form) Error!*const Pred {
+        const p = try self.a.create(Pred);
+        if (keywordName(f) != null) {
+            p.* = .{ .key = f };
+            return p;
+        }
+        switch (kindOf(f)) {
+            .set => p.* = .{ .member = f },
+            .map => p.* = .{ .match = f },
+            .list => {
+                const all = try self.formsOf(f);
+                const name = if (all.len > 0) symbolName(all[0]) orelse "" else "";
+                const args = try self.a.alloc(Pred, if (all.len > 0) all.len - 1 else 0);
+                for (args, 1..) |*q, i| q.* = (try self.predOf(all[i])).*;
+                if (mem.eql(u8, name, "complement")) {
+                    if (args.len != 1) return self.fail("complement takes a predicate", .{});
+                    p.* = .{ .not = &args[0] };
+                } else if (mem.eql(u8, name, "every-pred") or mem.eql(u8, name, "some-fn")) {
+                    if (args.len == 0) return self.fail("{s} takes predicates", .{name});
+                    p.* = if (name[0] == 'e') .{ .all = args } else .{ .any = args };
+                } else return self.fail("{s} is not a predicate (see sedn --help)", .{try self.textOf(f)});
+            },
+            else => {
+                const name = symbolName(f) orelse return self.fail("{s} is not a predicate (see sedn --help)", .{try self.textOf(f)});
+                p.* = .{ .named = std.meta.stringToEnum(Named, name) orelse return self.fail("no predicate {s} (see sedn --help)", .{name}) };
+            },
+        }
+        return p;
+    }
+
+    fn holds(self: *Engine, p: *const Pred, f: Form) Error!bool {
+        switch (p.*) {
+            .not => |q| return !try self.holds(q, f),
+            .all => |qs| {
+                for (qs) |*q| if (!try self.holds(q, f)) return false;
+                return true;
+            },
+            .any => |qs| {
+                for (qs) |*q| if (try self.holds(q, f)) return true;
+                return false;
+            },
+            .key => |k| return switch (kindOf(f)) {
+                .map => if (try self.getKey(f, k)) |v| truthy(v) else false,
+                .set => self.hasMember(f, k),
+                else => false,
+            },
+            .member => |set| return self.hasMember(set, f),
+            .match => |m| return self.matches(f, m),
+            .first_in => |ks| {
+                const k = kindOf(f);
+                if (k != .vector and k != .list) return false;
+                var it = Kids.of(f).?;
+                const x = (try it.next()) orelse return false;
+                return self.hasMember(ks, x);
+            },
+            .named => |n| return self.named(n, f),
+        }
+    }
+
+    fn named(self: *Engine, n: Named, f: Form) Error!bool {
+        const tag: Tag = if (atomToken(f)) |t| t.tag else .eof;
+        return switch (n) {
+            .@"nil?" => isNil(f),
+            .@"some?" => !isNil(f),
+            .@"true?" => tag == .kw_true,
+            .@"false?" => tag == .kw_false,
+            .@"boolean?" => tag == .kw_true or tag == .kw_false,
+            .@"string?" => tag == .string,
+            .@"keyword?" => tag == .keyword or tag == .auto_keyword,
+            .@"symbol?" => tag == .symbol,
+            .@"number?" => tag == .integer or tag == .float,
+            .@"integer?", .@"int?" => tag == .integer,
+            .@"float?", .@"double?" => tag == .float,
+            .@"map?" => kindOf(f) == .map,
+            .@"vector?" => kindOf(f) == .vector,
+            .@"list?", .@"seq?" => kindOf(f) == .list,
+            .@"set?" => kindOf(f) == .set,
+            .@"coll?" => kindOf(f) != .atom,
+            .@"empty?", .@"not-empty" => (try self.isEmpty(f)) == (n == .@"empty?"),
+            .identity => truthy(f),
+            .@"odd?", .@"even?" => {
+                const x = intOf(f) orelse return self.fail("{t} takes an integer, not {s}", .{ n, try self.textOf(f) });
+                return (@mod(x, 2) == 1) == (n == .@"odd?");
+            },
+            .@"pos?", .@"neg?", .@"zero?" => {
+                const x = floatOf(f) orelse return self.fail("{t} takes a number, not {s}", .{ n, try self.textOf(f) });
+                return switch (n) {
+                    .@"pos?" => x > 0,
+                    .@"neg?" => x < 0,
+                    else => x == 0,
+                };
+            },
+        };
+    }
+
+    fn isEmpty(self: *Engine, f: Form) Error!bool {
+        if (isNil(f)) return true;
+        if (stringBody(f)) |b| return b.len == 0;
+        var it = Kids.of(f) orelse return self.fail("empty? takes a collection or a string, not {s}", .{try self.textOf(f)});
+        return (try it.next()) == null;
+    }
+
+    fn fnOf(self: *Engine, op: []const u8, f: Form) Error!Fn {
+        const name = symbolName(f) orelse return self.fail("{s}: {s} is not a function", .{ op, try self.textOf(f) });
+        return std.meta.stringToEnum(Fn, name) orelse self.fail("{s}: no function {s} (see sedn --help)", .{ op, name });
     }
 
     /// Reads a program: one or more (op ...) forms, run in order.
@@ -1108,24 +1522,46 @@ pub const Engine = struct {
             const r = list.items;
             if (mem.eql(u8, name, "get-in")) {
                 if (r.len != 1) return self.fail("get-in takes a path", .{});
-                try ops.append(self.a, .{ .kind = .get, .path = try self.pathOf(r[0]) });
+                try ops.append(self.a, .{ .kind = .get, .paths = try self.only(try self.pathOf(r[0])) });
                 narrows = true;
+            } else if (mem.eql(u8, name, "view") or mem.eql(u8, name, "view-single")) {
+                if (r.len != 1) return self.fail("{s} takes a lens", .{name});
+                try ops.append(self.a, .{ .kind = .get, .paths = try self.lensOf(r[0]), .lens = true, .single = name.len > 4 });
+                narrows = true;
+            } else if (mem.eql(u8, name, "update")) {
+                if (r.len < 2) return self.fail("update takes a lens and a function", .{});
+                const lens = try self.lensOf(r[0]);
+                if (kindOf(r[1]) != .list) {
+                    try ops.append(self.a, .{ .kind = .call, .paths = lens, .f = try self.fnOf("update", r[1]), .args = r[2..], .lens = true });
+                    continue;
+                }
+                // (update LENS (put V)), (update LENS (F ARG...))
+                if (r.len != 2) return self.fail("update takes F ARG... or (F ARG...), not both", .{});
+                const call_ = try self.formsOf(r[1]);
+                if (call_.len == 0) return self.fail("update: () is not a function", .{});
+                if (isSymbol(call_[0], "put")) {
+                    if (call_.len != 2) return self.fail("put takes a value", .{});
+                    try ops.append(self.a, .{ .kind = .set, .paths = lens, .value = call_[1], .lens = true });
+                } else {
+                    try ops.append(self.a, .{ .kind = .call, .paths = lens, .f = try self.fnOf("update", call_[0]), .args = call_[1..], .lens = true });
+                }
+            } else if (mem.eql(u8, name, "delete")) {
+                if (r.len != 1) return self.fail("delete takes a lens", .{});
+                try ops.append(self.a, .{ .kind = .delete, .paths = try self.lensOf(r[0]), .lens = true });
             } else if (mem.eql(u8, name, "assoc-in")) {
                 if (r.len != 2) return self.fail("assoc-in takes a path and a value", .{});
-                try ops.append(self.a, .{ .kind = .set, .path = try self.pathOf(r[0]), .value = r[1] });
+                try ops.append(self.a, .{ .kind = .set, .paths = try self.only(try self.pathOf(r[0])), .value = r[1] });
             } else if (mem.eql(u8, name, "dissoc-in")) {
                 if (r.len != 1) return self.fail("dissoc-in takes a path", .{});
                 const path = try self.pathOf(r[0]);
                 if (path.len == 0) return self.fail("dissoc-in takes a path that names something", .{});
-                try ops.append(self.a, .{ .kind = .delete, .path = path });
+                try ops.append(self.a, .{ .kind = .delete, .paths = try self.only(path) });
             } else if (mem.eql(u8, name, "update-in")) {
                 if (r.len < 2) return self.fail("update-in takes a path and a function", .{});
-                const fname = symbolName(r[1]) orelse return self.fail("update-in: {s} is not a function", .{try self.textOf(r[1])});
-                const f = std.meta.stringToEnum(Fn, fname) orelse return self.fail("update-in: no function {s} (see sedn --help)", .{fname});
-                try ops.append(self.a, .{ .kind = .call, .path = try self.pathOf(r[0]), .f = f, .args = r[2..] });
+                try ops.append(self.a, .{ .kind = .call, .paths = try self.only(try self.pathOf(r[0])), .f = try self.fnOf("update-in", r[1]), .args = r[2..] });
             } else {
                 const f = std.meta.stringToEnum(Fn, name) orelse return self.fail("program: no op {s} (see sedn --help)", .{name});
-                try ops.append(self.a, .{ .kind = .call, .path = &.{}, .f = f, .args = r });
+                try ops.append(self.a, .{ .kind = .call, .paths = try self.only(&.{}), .f = f, .args = r });
             }
         }
         if (ops.items.len == 0) return self.fail("program: no op", .{});
@@ -1133,28 +1569,49 @@ pub const Engine = struct {
     }
 
     /// Runs prog on one value and appends what comes of it: the value as changed,
-    /// or whatever its get-in ops selected.
+    /// or whatever its get-in and view ops selected. A value a delete removed
+    /// whole is gone, and later ops do not see it.
     fn run(self: *Engine, prog: Program, root: Form, outs: *std.ArrayList(Form)) Error!Outcome {
         var cur: std.ArrayList(Form) = .empty;
         try cur.append(self.a, root);
         var outcome: Outcome = .keep;
-        for (prog.ops) |op| switch (op.kind) {
-            .get => {
-                var next: std.ArrayList(Form) = .empty;
-                for (cur.items) |f| try self.select(f, op.path, &next);
-                cur = next;
-            },
-            .set, .call, .delete => {
-                const leaf: Leaf = switch (op.kind) {
-                    .set => .{ .set = op.value },
-                    .call => .{ .call = .{ .f = op.f, .args = op.args } },
-                    else => .delete,
-                };
-                for (cur.items) |*slot| {
-                    if (try self.transform(slot, op.path, leaf) == .replaced) outcome = .replaced;
-                }
-            },
-        };
+        defer self.create = true;
+        for (prog.ops) |op| {
+            self.create = !op.lens;
+            switch (op.kind) {
+                .get => {
+                    var next: std.ArrayList(Form) = .empty;
+                    for (cur.items) |f| {
+                        const before = next.items.len;
+                        for (op.paths) |p| try self.select(f, p, &next);
+                        const n = next.items.len - before;
+                        if (op.single and n != 1) return self.fail("view-single found {d} foci, but expected exactly 1", .{n});
+                    }
+                    cur = next;
+                },
+                .set, .call, .delete => {
+                    const leaf: Leaf = switch (op.kind) {
+                        .set => .{ .set = op.value },
+                        .call => .{ .call = .{ .f = op.f, .args = op.args } },
+                        else => .delete,
+                    };
+                    var i: usize = 0;
+                    while (i < cur.items.len) {
+                        const gone = for (op.paths) |p| {
+                            switch (try self.transform(&cur.items[i], p, leaf)) {
+                                .keep => {},
+                                .replaced => outcome = .replaced,
+                                .delete => break true,
+                            }
+                        } else false;
+                        if (gone) {
+                            _ = cur.orderedRemove(i);
+                            outcome = .delete;
+                        } else i += 1;
+                    }
+                },
+            }
+        }
         try outs.appendSlice(self.a, cur.items);
         return outcome;
     }
@@ -1193,18 +1650,31 @@ pub const Engine = struct {
         if (vi.len == 0) {
             // Nothing to edit yet: the program builds the first form.
             _ = try self.run(prog, .none, &outs);
-            if (outs.items[0] != .none) {
+            if (outs.items.len > 0 and outs.items[0] != .none) {
                 try t.items.append(self.a, .{
                     .gap = if (openComment(t.tail)) try self.cat(&.{ t.tail, "\n" }) else t.tail,
                     .form = outs.items[0],
                 });
                 t.tail = "\n";
             }
-        } else for (vi) |i| {
-            outs.clearRetainingCapacity();
-            const outcome = try self.run(prog, t.items.items[i].form, &outs);
-            t.items.items[i].form = outs.items[0];
-            if (outcome == .replaced and outs.items[0] != .coll) fixGaps(t, i);
+        } else {
+            var gone: std.ArrayList(u32) = .empty;
+            for (vi) |i| {
+                outs.clearRetainingCapacity();
+                const outcome = try self.run(prog, t.items.items[i].form, &outs);
+                if (outs.items.len == 0) {
+                    // A delete took the whole form.
+                    try gone.append(self.a, i);
+                    continue;
+                }
+                t.items.items[i].form = outs.items[0];
+                if (outcome == .replaced and outs.items[0] != .coll) fixGaps(t, i);
+            }
+            var k = gone.items.len;
+            while (k > 0) {
+                k -= 1;
+                try self.removeRange(t, gone.items[k], gone.items[k]);
+            }
         }
         try self.render(.{ .coll = t }, out);
         return 1;

@@ -260,6 +260,140 @@ test "errors name what is wrong" {
     try testing.expectError(error.Syntax, e.runText("(assoc-in [:a] 1)", "{:a \"open}"));
 }
 
+test "lenses: traversy's README examples" {
+    try t("(update all-values inc)", "{:x 2 :y 4}", "{:x 3 :y 5}");
+    try t("(view all-values)", "{:x 2 :y 4}", "2\n4\n");
+    try t("(update (*> each all-values) inc)", "[{:x 1 :y 2} {:x 2 :y 7}]", "[{:x 2 :y 3} {:x 3 :y 8}]");
+    try t("(view (*> each all-values))", "[{:x 1 :y 2} {:x 2 :y 7}]", "1\n2\n2\n7\n");
+    try t("(update (only odd?) inc) (update (only odd?) inc)", "[1 2 3]", "[2 2 4]");
+}
+
+test "lenses: each kind of lens" {
+    try t("(view it)", "{:a 1}", "{:a 1}\n");
+    try t("(view nothing)", "{:a 1}", "");
+    try t("(view each)", "{:x 2 :y 4}", "[:x 2]\n[:y 4]\n");
+    try t("(view all-entries)", "#{1}", "1\n");
+    try t("(view all-keys)", "{:x 2 :y 4}", ":x\n:y\n");
+    try t("(view indexed)", "[:a :b]", "[0 :a]\n[1 :b]\n");
+    try t("(update (*> indexed (in [1])) str)", "[:a :b]", "[\":a\" \":b\"]");
+    try t("(view (in [:a :b]))", "{:a {:b 1}}", "1\n");
+    try t("(view [:a :b])", "{:a {:b 1}}", "1\n");
+    try t("(view (in [:a :zz] :none))", "{:a {:b 1}}", ":none\n");
+    try t("(view (xth 1))", "(:a :b :c)", ":b\n");
+    try t("(view (xth -1))", "[:a :b :c]", ":c\n");
+    try t("(view (xth 9 :none))", "[:a]", ":none\n");
+    try t("(view (*> all-values maybe))", "{:a 1 :b nil}", "1\n");
+    try t("(view (conditionally map?))", "{:a 1} [2]", "{:a 1}\n");
+    try t("(view (select-entries [:b :c]))", "{:a 1 :b 2 :c 3}", "[:b 2]\n[:c 3]\n");
+    try t("(view (*> [:a] each))", "{:a [1 2]}", "1\n2\n");
+    try t("(view (combine [:a] each))", "{:a [1 2]}", "1\n2\n");
+    try t("(view (+> [:a] [:b]))", "{:a 1 :b 2}", "1\n2\n");
+    try t("(view (both [:b] [:a]))", "{:a 1 :b 2}", "2\n1\n");
+    try t("(view (*> (+> [:a] [:b]) (+> [:x] [:y])))", "{:a {:x 1 :y 2} :b {:x 3}}", "1\n2\n3\n");
+    try t("(view (*>))", "1", "1\n");
+    try t("(view (+>))", "1", "");
+    try t("(view (*> each [1]))", "[[:a :b] [:c :d]]", ":b\n:d\n");
+}
+
+test "lenses: predicates" {
+    const v = "[1 -2 0 :k \"s\" \"\" nil true [] [1] {:on true} {:on false}]";
+    try t("(view (only string?))", v, "\"s\"\n\"\"\n");
+    try t("(view (only (some-fn nil? true?)))", v, "nil\ntrue\n");
+    try t("(view (only (every-pred coll? not-empty)))", v, "[1]\n{:on true}\n{:on false}\n");
+    try t("(view (only :on))", v, "{:on true}\n");
+    try t("(view (only (every-pred map? (complement :on))))", v, "{:on false}\n");
+    try t("(view (only {:on false}))", v, "{:on false}\n");
+    try t("(view (only #{:k 0}))", v, "0\n:k\n");
+    try t("(view (only (every-pred number? pos?)))", v, "1\n");
+    try t("(view (only (every-pred integer? even?)))", v, "-2\n0\n");
+    try t("(view (only identity))", "[nil false 0]", "0\n");
+    try t("(view (only :a))", "[#{:a} #{:b}]", "#{:a}\n");
+    try fails("(view (only pos?))", "[:k]", "pos? takes a number");
+    try fails("(view (only frob?))", "[]", "no predicate frob?");
+    try fails("(view (only (frob 1)))", "[]", "is not a predicate");
+}
+
+test "lenses: update and put change what is there and create nothing" {
+    try t("(update [:a] inc)", "{:a 1}", "{:a 2}");
+    try t("(update [:b] (put 1))", "{:a 1}", "{:a 1}");
+    try t("(update [:a :b] (put 1))", "{}", "{}");
+    try t("(update [:a :b] (put 1))", "{:a 5}", "{:a 5}");
+    try t("(update [:k] (put 1))", "[1]", "[1]");
+    try t("(update [5] (put 1))", "[1]", "[1]");
+    try t("(update [1] (put 1))", "[1]", "[1]");
+    try t("(update (xth 7) inc)", "[1]", "[1]");
+    try t("(update (in [:a] 0) inc)", "{}", "{}");
+    try t("(update each (assoc :x 1))", "[{} {:x 0}]", "[{:x 1} {:x 1}]");
+    try t("(update (*> [:hooks] (only (complement :on))) assoc :on true)", "{:hooks [{:id :a :on false} {:id :b :on true}]}", "{:hooks [{:id :a :on true} {:id :b :on true}]}");
+    try t("(update (+> [:a] [:a]) inc)", "{:a 1}", "{:a 3}");
+    try t("(update it (put {:fresh 1}))", ";; c\n{:a 1}\n", ";; c\n{:fresh 1}\n");
+    try t("(update (*> [:hooks] (only {:id :b}) [:n]) inc)",
+        \\;; hooks
+        \\{:hooks [{:id :a :n 1} ; first
+        \\         {:id :b :n 2} ; second
+        \\         {:id :c :n 3}]}
+        \\
+    ,
+        \\;; hooks
+        \\{:hooks [{:id :a :n 1} ; first
+        \\         {:id :b :n 3} ; second
+        \\         {:id :c :n 3}]}
+        \\
+    );
+    try fails("(update [:a] frob)", "{}", "no function frob");
+    try fails("(update [:a] (put))", "{}", "put takes a value");
+    try fails("(update [:a] (put 1) 2)", "{}", "not both");
+}
+
+test "lenses: an entry written back renames its key in place" {
+    try t("(update (*> (select-entries [:a]) [0]) (put :renamed))", "{:a 1 ; one\n :b 2}", "{:renamed 1 ; one\n :b 2}");
+    try t("(update (select-entries [:a]) (put [:z 9]))", "{:a 1 :b 2}", "{:z 9 :b 2}");
+    try t("(update (*> [:deps] all-keys (conditionally #{foo/bar})) (put foo/baz))", "{:deps {foo/bar {:v 1}\n        q/r {:v 2}}}", "{:deps {foo/baz {:v 1}\n        q/r {:v 2}}}");
+    try t("(view each)", "#:db{:host \"h\" :_/x 1}", "[:db/host \"h\"]\n[:x 1]\n");
+    try t("(update (*> (select-entries [:db/port]) [0]) (put :db/p))", "#:db{:host \"h\" :port 1}", "#:db{:host \"h\" :p 1}");
+    try t("(update all-keys identity)", "{:a 1 :b 2}", "{:a 1 :b 2}");
+    try fails("(update all-keys (put :z))", "{:a 1 :b 2}", ":z is a key of the map already");
+    try fails("(update each (put 3))", "{:a 1}", "an entry is a [key value] vector, not 3");
+    try fails("(update each (put [1]))", "{:a 1}", "an entry is a [key value] vector");
+    try fails("(update indexed (put [5 9]))", "[1 2]", "index of an element cannot change");
+    try fails("(view indexed)", "{:a 1}", "indexed takes a sequence");
+    try fails("(view (xth 0))", "{:a 1}", "xth takes a sequence");
+}
+
+test "lenses: delete" {
+    try t("(delete (*> [:hooks] (only {:id :b})))", "{:hooks [{:id :a} ; first\n         {:id :b} ; second\n         {:id :c}]}", "{:hooks [{:id :a} ; first\n         {:id :c}]}");
+    try t("(delete (*> each [1]))", "{:a 1 :b 2}", "{}");
+    try t("(delete (*> each [0]))", "{:a 1 :b 2}", "{}");
+    try t("(delete (select-entries [:a]))", "{:a 1 :b 2}", "{:b 2}");
+    try t("(delete (only odd?))", "[1 2 3 4]", "[2 4]");
+    try t("(delete (only odd?))", "#{1 2}", "#{2}");
+    try t("(delete [:zz])", "{:a 1}", "{:a 1}");
+    try t("(delete (conditionally :a))", ";; one\n{:a 1}\n;; two\n{:b 2}\n", ";; one\n;; two\n{:b 2}\n");
+    try t("(delete it)", "{:a 1}\n", "");
+    try t("(delete it) (assoc-in [:x] 1)", "{:a 1}", "");
+    try t("(delete (conditionally :a)) (assoc :seen true)", "{:a 1} {:b 2}", "{:b 2 :seen true}");
+}
+
+test "lenses: view-single, bindings, errors" {
+    try t("(view-single (xth 0))", "[1 2]", "1\n");
+    try fails("(view-single each)", "[1 2]", "found 2 foci, but expected exactly 1");
+    try fails("(view-single [:zz])", "{}", "found 0 foci");
+    try fails("(view (frob))", "{}", "no lens frob");
+    try fails("(view frob)", "{}", "no lens frob");
+    try fails("(view :a)", "{}", ":a is not a lens");
+    try fails("(view each each)", "{}", "view takes a lens");
+    try fails("(view (combine each))", "{}", "combine takes two lenses");
+    try fails("(view (xth :a))", "{}", "xth takes an index");
+    try fails("(view (in :a))", "{}", "a path is a vector");
+    try fails("(delete)", "{}", "delete takes a lens");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var e: Engine = .{ .a = arena.allocator() };
+    const binds = [_]engine.Bind{.{ .name = "l", .form = try e.atom("(*> each [1])") }};
+    e.binds = &binds;
+    try testing.expectEqualStrings("{:a 2}", try e.runText("(update $l inc)", "{:a 1}"));
+}
+
 const Path = struct { text: []const u8, index: bool };
 
 /// Every path of f that a program can spell: map keys that are plain atoms and
@@ -334,6 +468,11 @@ fn property(src: []const u8, at_least: usize) !void {
         }
         try testing.expectEqual(before - old_tokens - @intFromBool(!path.index), try tokenCount(a, gone));
 
+        // The same path as a lens: it reads, writes and removes what the path ops do.
+        try testing.expectEqualStrings(old, try run(a, try std.fmt.allocPrint(a, "(view [{s}])", .{p}), src));
+        try testing.expectEqualStrings(set, try run(a, try std.fmt.allocPrint(a, "(update [{s}] (put :sedn/new))", .{p}), src));
+        try testing.expectEqualStrings(gone, try run(a, try std.fmt.allocPrint(a, "(delete [{s}])", .{p}), src));
+
         // conj fails on an atom, which is not what is being checked here.
         const grown = quiet(a, try std.fmt.allocPrint(a, "(update-in [{s}] conj [:sedn/k :sedn/v])", .{p}), src) orelse continue;
         if (doc_mod.describe(a, grown, false)) |why| {
@@ -343,6 +482,10 @@ fn property(src: []const u8, at_least: usize) !void {
     }
     try testing.expectEqualStrings(src, try run(a, "(identity)", src));
     try testing.expectEqualStrings(src, try run(a, "(dissoc-in [:sedn/absent :x])", src));
+    // A lens that changes nothing leaves every byte where it was.
+    try testing.expectEqualStrings(src, try run(a, "(update (*> each each each) identity)", src));
+    try testing.expectEqualStrings(src, try run(a, "(update (*> each (in [0])) identity)", src));
+    try testing.expectEqualStrings(src, try run(a, "(update [:sedn/absent] (put 1))", src));
 }
 
 test "property: every path of a hand-written configuration" {

@@ -28,8 +28,8 @@ mostly start-up cost.
 
 ## Programs
 
-A program is one or more ops in Clojure's own names, run in order on every top-level form of the
-document. Later ops see what earlier ops did.
+A program is one or more ops in Clojure's own names, or traversy's (see [Lenses](#lenses)), run in
+order on every top-level form of the document. Later ops see what earlier ops did.
 
 | Op | Effect |
 |---|---|
@@ -55,19 +55,70 @@ After a `get-in` the rest of the program works on what it selected, so
 string, quoted and escaped, and `--edn NAME EDN` binds any form. That keeps shell quoting out of
 the program. `-f FILE` reads the program from a file. `sedn --help` has the full reference.
 
+## Lenses
+
+The ops above address one place per path segment, and `*` and `{:k v}` are the only ways a path
+fans out. Lenses are a second notation for the same edits, taken from
+[traversy](https://github.com/ctford/traversy): a lens names the values it focuses on, lenses
+compose, and one lens drives both reading and writing.
+
+```sh
+sedn '(view (*> [:hooks] each (in [:id])))' agents.edn
+sedn -i '(update (*> [:hooks] (only (complement :on))) assoc :on true)' agents.edn
+sedn -i '(update (*> [:deps] all-keys (conditionally #{foo/bar})) (put foo/baz))' deps.edn
+sedn -i '(delete (*> [:hooks] (only {:event :Stop})))' agents.edn
+```
+
+| Op | Effect |
+|---|---|
+| `(view LENS)` | Print each focus, one per line. Exit 1 when there is none. |
+| `(view-single LENS)` | The same, and an error unless there is exactly one. |
+| `(update LENS F ARG...)` | Replace each focus with `(F it ARG...)`; `(update LENS (F ARG...))` is the same. |
+| `(update LENS (put V))` | Set each focus to `V`. |
+| `(delete LENS)` | Remove each focus. sedn's own; traversy has no delete. |
+
+| Lens | Focus |
+|---|---|
+| `it`, `nothing` | The value itself; nothing. |
+| `(in PATH)`, `(in PATH NF)` | What PATH names, as in the ops above. `view` gives `NF` where it names nothing. A bare vector is `(in VECTOR)`. |
+| `(xth N)`, `(xth N NF)` | The element at index N of a vector, list or set. |
+| `each`, `all-entries` | Every element; every entry of a map as a `[key value]` vector. |
+| `all-values`, `all-keys` | `(*> each (in [1]))` and `(*> each (in [0]))`. |
+| `indexed` | Every element of a sequence as an `[index element]` vector. |
+| `(only P)`, `(conditionally P)`, `maybe` | The elements for which P holds; the value itself when P holds; `(conditionally some?)`. |
+| `(select-entries KEYS)` | The entries whose key is one of KEYS. |
+| `(*> L...)`, `(combine A B)` | Each lens inside the foci of the one before it. |
+| `(+> L...)`, `(both A B)` | The lenses side by side: `view` gives the foci of both, `update` changes both in turn. |
+
+A predicate P is a keyword (true of a map whose value there is truthy), a set (true of its
+members), a map `{:k v ...}` (true of a map holding those entries, as in a path), `(complement P)`,
+`(every-pred P...)`, `(some-fn P...)`, or one of `nil? some? true? false? boolean? string?
+keyword? symbol? number? integer? int? float? double? map? vector? list? seq? set? coll? empty?
+not-empty odd? even? pos? neg? zero? identity`. Since EDN has no functions, the predicates are a
+fixed set and `{:k v}` reads as sedn's selector, not as Clojure's map lookup.
+
+Lens ops change what is there and create nothing, which is traversy's own rule (`update` through
+`in` applies only where `get-in` finds a value). `(update [:a :b] (put 1))` on `{}` leaves it
+as it was; `assoc-in` is the op that builds the maps a path needs. An entry focused as a
+`[key value]` vector is written back as one: a new key renames the entry in place, keeping its
+value and the text around it, and a key the map holds already is an error rather than the silent
+merge `into` would make. An index from `indexed` cannot change. A `delete` whose focus is a
+whole top-level form, as in `(delete (conditionally {:id :old}))` on a file of several forms,
+removes that form, and the ops after it do not see it.
+
 ## Files
 
 Without a file, or with `-`, the document is stdin and the result goes to stdout. `-i` writes
 the result back: to a temporary file beside the original and then a rename over it, so a reader
 sees the old bytes or the new ones. A symlink keeps pointing where it did, the file keeps its
 mode, a file the program did not change is not written at all, and a file that does not exist is
-an empty document. `-i` refuses a program with `get-in`, which would replace the file with the
-selection.
+an empty document. `-i` refuses a program with `get-in` or `view`, which would replace the file with
+the selection.
 
 `sedn --check FILE...` parses each file as strict EDN and exits 1 with `FILE:LINE:COL: message`
 for one that is not (unbalanced brackets, an odd map, a duplicate key, Clojure-only syntax).
 
-Exit status: 0 done, 1 `get-in` selected nothing or `--check` found a bad file, 2 error.
+Exit status: 0 done, 1 `get-in` or `view` selected nothing or `--check` found a bad file, 2 error.
 
 ## Layout rules
 

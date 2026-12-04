@@ -69,6 +69,22 @@ printf '{:a [1 2}' >"$dir/broken.edn"
 "$sedn" -i '(assoc :b 1)' "$dir/broken.edn" >/dev/null 2>&1; eq "-i on a broken file: exit 2" 2 $?
 eq "-i left the broken file alone" '{:a [1 2}' "$(cat "$dir/broken.edn")"
 
+# --- lenses
+eq "view prints each focus" ':a
+:b' "$(printf '{:hooks [{:id :a} {:id :b}]}' | "$sedn" '(view (*> [:hooks] each [:id]))')"
+printf '{:a 1}' | "$sedn" '(view [:zz])' >/dev/null; eq "view nothing: exit 1" 1 $?
+printf '[1 2]' | "$sedn" '(view-single each)' >/dev/null 2>&1; eq "view-single of two: exit 2" 2 $?
+"$sedn" -i '(view [:a])' "$dir/f.edn" >/dev/null 2>&1; eq "-i refuses view" 2 $?
+printf ';; hooks\n{:hooks [{:id :a :on false} ; off\n         {:id :b :on true}]}\n' >"$dir/l.edn"
+"$sedn" -i '(update (*> [:hooks] (only (complement :on))) assoc :on true)' "$dir/l.edn"
+eq "-i update through a lens" ';; hooks
+{:hooks [{:id :a :on true} ; off
+         {:id :b :on true}]}' "$(cat "$dir/l.edn")"
+printf '{:id :a}\n{:id :b}\n' >"$dir/forms.edn"
+"$sedn" -i '(delete (conditionally {:id :a}))' "$dir/forms.edn"
+eq "-i delete of a whole top-level form" '{:id :b}' "$(cat "$dir/forms.edn")"
+eq "a lens bound with --edn" '{:a 2}' "$(printf '{:a 1}' | "$sedn" --edn l '(*> each [1])' '(update $l inc)')"
+
 # --- a file past the size where lexing goes parallel
 awk 'BEGIN{print "{:items ["; for(i=0;i<40000;i++) printf "  {:id %d :name \"item-%d\" ; note %d\n   :tags [:a :b]}\n", i,i,i; print " ]\n :meta {:count 40000}}"}' >"$dir/big.edn"
 eq "big: read the far end" '"item-39999"' "$("$sedn" '(get-in [:items -1 :name])' "$dir/big.edn")"

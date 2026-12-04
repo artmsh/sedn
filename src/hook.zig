@@ -27,6 +27,7 @@ const guide =
     \\  sedn '(get-in [:hooks 0 :command])' FILE              read; -r prints a string raw
     \\  sedn -i '(assoc-in [:a] 1) (dissoc-in [:b])' FILE     several ops run in order; (assoc-in [] FORM) replaces the whole form
     \\  sedn -i --arg v "any text" '(assoc-in [:k] $v)' FILE  $v is the text as a string literal; --edn binds a form
+    \\  sedn -i '(update (*> [:hooks] (only {:on false})) assoc :on true)' FILE  traversy lenses (view update delete) change what is there and create nothing
     \\Edit and Write still work on .edn for changes to comments and whitespace only, and for new files. sedn --help has the rest.
 ;
 
