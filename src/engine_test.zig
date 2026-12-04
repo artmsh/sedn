@@ -352,7 +352,18 @@ test "lenses: an entry written back renames its key in place" {
     try t("(view each)", "#:db{:host \"h\" :_/x 1}", "[:db/host \"h\"]\n[:x 1]\n");
     try t("(update (*> (select-entries [:db/port]) [0]) (put :db/p))", "#:db{:host \"h\" :port 1}", "#:db{:host \"h\" :p 1}");
     try t("(update all-keys identity)", "{:a 1 :b 2}", "{:a 1 :b 2}");
-    try fails("(update all-keys (put :z))", "{:a 1 :b 2}", ":z is a key of the map already");
+    try fails("(update all-keys (put :z))", "{:a 1 :b 2}", ":z would be a key of the map twice");
+    // A swap passes through a collision and ends without one.
+    try t("(update all-keys (put :t)) (update (*> (select-entries [:t]) [0]) (put :a))", "{:a 1}", "{:a 1}");
+    try fails("(update (+> (*> (select-entries [:a]) [0]) (*> (select-entries [:b]) [0])) (put :z))", "{:a 1 :b 2}", ":z would be a key of the map twice");
+    // A compound key edited inside, materialized before or not.
+    try fails("(update (*> (select-entries [[1]]) [0] (+> [0] [0])) inc)", "{[1] :a [3] :b}", "[3] would be a key of the map twice");
+    try fails("(update (*> (select-entries [[1]]) [0] [0]) inc) (update (*> (select-entries [[2]]) [0] [0]) inc)", "{[1] :a [3] :b}", "[3] would be a key");
+    try t("(update (*> (select-entries [[1]]) [0] [0]) inc)", "{[1] :a [3] :b}", "{[2] :a [3] :b}");
+    // In a namespaced map, the key as it reads there.
+    try fails("(update (*> (select-entries [:ns/a]) [0]) (put :_/b))", "#:ns{:_/b 0 :a 1}", "cannot be written as a key of this #:ns map");
+    try fails("(update (*> (select-entries [:ns/a]) [0]) (put :b))", "#:ns{:_/b 0 :a 1}", ":b would be a key of the map twice");
+    try t("(update (*> (select-entries [:ns/a]) [0]) (put :ns/c))", "#:ns{:_/b 0 :a 1}", "#:ns{:_/b 0 :c 1}");
     try fails("(update each (put 3))", "{:a 1}", "an entry is a [key value] vector, not 3");
     try fails("(update each (put [1]))", "{:a 1}", "an entry is a [key value] vector");
     try fails("(update indexed (put [5 9]))", "[1 2]", "index of an element cannot change");
@@ -392,6 +403,59 @@ test "lenses: view-single, bindings, errors" {
     const binds = [_]engine.Bind{.{ .name = "l", .form = try e.atom("(*> each [1])") }};
     e.binds = &binds;
     try testing.expectEqualStrings("{:a 2}", try e.runText("(update $l inc)", "{:a 1}"));
+}
+
+test "lenses: (+> ...) branches at each focus" {
+    try t("(view (*> each (+> [0] [1])))", "[[:a 1] [:b 2]]", ":a\n1\n:b\n2\n");
+    // The predicate before the branch is not asked again between them.
+    try t("(update (*> (only {:n 1}) (+> [:n] [:a])) inc)", "[{:n 1 :a 2}]", "[{:n 2 :a 3}]");
+    try t("(view (*> (+> [:a] [:b]) (+> [:x] [:y])))", "{:a {:x 1 :y 2} :b {:x 3}}", "1\n2\n3\n");
+    try t("(delete (+> [:a] [:b]))", "{:a 1 :b 2 :c 3}", "{:c 3}");
+}
+
+test "lenses: a set keeps one of the members a write makes equal" {
+    try t("(update each (put 0))", "#{1 2}", "#{0}");
+    try t("(update (xth 1) (put 1))", "#{1 2 3}", "#{1 3}");
+    try t("(update (*> each [:a]) (put 1))", "#{{:a 1} {:a 2}}", "#{{:a 1}}");
+    try t("(update [:old] (put :new))", "#{:old :keep}", "#{:new :keep}");
+    try t("(update [:old] (put :keep))", "#{:old :keep}", "#{:keep}");
+    try t("(assoc-in [*] 0)", "#{1 2}", "#{0}");
+    try fails("(assoc-in [:old] :new)", "#{:old}", "cannot be changed in place");
+}
+
+test "lenses: views of one value are edited apart" {
+    try t("(assoc :a 1) (view (both it it)) (update [:a] inc)", "{:a 0}", "{:a 2}\n{:a 2}\n");
+}
+
+test "lenses: an empty document has nothing to focus on" {
+    try t("(update it (put 1))", "", "");
+    try t("(update it (put 1))", ";; c\n", ";; c\n");
+    try t("(assoc-in [] 1)", "", "1\n");
+}
+
+test "lenses: a walk that finds nothing leaves every byte" {
+    try t("(update (*> all-values [:missing]) (put 0))", "{:a{}:b 2}", "{:a{}:b 2}");
+    try t("(update (*> each (only nil?)) (put 0))", "{:a[1]:b 2}", "{:a[1]:b 2}");
+    try t("(update (*> each [0]) identity)", "{[1]{}}", "{[1]{}}");
+}
+
+test "lenses: numbers by what they read as" {
+    const v = "[2/3 1 1N 0x1F 1.5M 2.5 -3/4]";
+    try t("(view (only integer?))", v, "1\n1N\n0x1F\n");
+    try t("(view (only int?))", v, "1\n0x1F\n");
+    try t("(view (only double?))", v, "2.5\n");
+    try t("(view (only (every-pred integer? odd?)))", v, "1\n1N\n0x1F\n");
+    try t("(view (only neg?))", v, "-3/4\n");
+    try t("(view (only number?))", "[2/3 :k]", "2/3\n");
+    try t("(view (only odd?))", "[99999999999999999999999N 2]", "99999999999999999999999N\n");
+}
+
+test "lenses: many removals in one collection" {
+    try t("(delete (only odd?))", "[1 2 3 4 5]", "[2 4]");
+    try t("(delete (only odd?))", "[1\n 2 ; two\n 3\n 4\n 5]", "[2 ; two\n 4]");
+    try t("(dissoc-in [*])", "{:a 1 ; one\n :b 2}", "{}");
+    try t("(delete (conditionally odd?))", "1 2 3 4\n", "2 4\n");
+    try t("(delete (conditionally odd?))", ";; a\n1\n;; b\n2\n3\n", ";; a\n;; b\n2\n");
 }
 
 const Path = struct { text: []const u8, index: bool };

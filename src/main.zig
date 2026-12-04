@@ -62,10 +62,12 @@ const usage =
     \\  (in PATH)  (in PATH NOT-FOUND)  (xth N)  (xth N NOT-FOUND)  [PATH...] as (in [PATH...])
     \\  (only P)  (conditionally P)  (select-entries KEYS)
     \\  (*> LENS...)  (combine A B)   one inside the other
-    \\  (+> LENS...)  (both A B)      side by side: view gives both, update changes both
-    \\each takes the entries of a map as [key value] vectors (a new key renames the entry,
-    \\and is an error when the map has that key already) and indexed the elements of a
-    \\sequence as [index element]. NOT-FOUND is what view gives where PATH names nothing.
+    \\  (+> LENS...)  (both A B)      side by side at each focus: view gives both, update
+    \\                               changes both
+    \\each takes the entries of a map as [key value] vectors (a new key renames the entry;
+    \\two keys that read the same are an error) and indexed the elements of a sequence as
+    \\[index element]. A write that makes set members equal keeps one. NOT-FOUND is what
+    \\view gives where PATH names nothing.
     \\P is a keyword (its value is truthy), a set (one of its members), {:k v ...} (a map
     \\with these entries), (complement P), (every-pred P...), (some-fn P...), or one of
     \\  nil? some? true? false? boolean? string? keyword? symbol? number? integer? int?

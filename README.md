@@ -99,12 +99,19 @@ fixed set and `{:k v}` reads as sedn's selector, not as Clojure's map lookup.
 
 Lens ops change what is there and create nothing, which is traversy's own rule (`update` through
 `in` applies only where `get-in` finds a value). `(update [:a :b] (put 1))` on `{}` leaves it
-as it was; `assoc-in` is the op that builds the maps a path needs. An entry focused as a
-`[key value]` vector is written back as one: a new key renames the entry in place, keeping its
-value and the text around it, and a key the map holds already is an error rather than the silent
-merge `into` would make. An index from `indexed` cannot change. A `delete` whose focus is a
-whole top-level form, as in `(delete (conditionally {:id :old}))` on a file of several forms,
-removes that form, and the ops after it do not see it.
+as it was, and so does any lens op on an empty document; `assoc-in` is the op that builds the
+maps a path needs. `(+> A B)` branches at each focus, so `(*> each (+> [0] [1]))` gives the
+key and value of one entry before those of the next, and a predicate before the branch is not
+asked again between its paths.
+
+An entry focused as a `[key value]` vector is written back as one: a new key renames the entry in
+place, keeping its value and the text around it. When the renames of one traversal leave two keys
+that read the same, the program fails rather than merge them as `into` would; a key that a
+`#:ns{...}` map cannot spell is an error too. A write that makes two members of a set equal
+keeps the first of them, as `conj` would, and a set member a path names can be replaced through
+a lens (`(update [:old] (put :new))`), which `update-in` refuses. An index from `indexed` cannot
+change. A `delete` whose focus is a whole top-level form, as in `(delete (conditionally {:id
+:old}))` on a file of several forms, removes that form, and the ops after it do not see it.
 
 ## Files
 

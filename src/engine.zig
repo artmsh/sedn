@@ -126,15 +126,14 @@ pub const Step = union(enum) {
     /// (in PATH NF), (xth N NF): what path names, or nf when it names nothing.
     /// A write goes to what is there only.
     default: struct { path: []const Step, nf: Form },
+    /// (+> A B ...): each path in turn from the one focus, the rest after each.
+    /// No paths at all is the lens nothing.
+    both: []const []const Step,
 };
-
-/// The alternatives of a lens, each a path: (+> a b) is two.
-pub const Lens = []const []const Step;
 
 pub const Op = struct {
     kind: enum { get, set, call, delete },
-    /// Each in turn; more than one only from (+> ...) or (both ...).
-    paths: Lens,
+    path: []const Step,
     value: Form = .none,
     f: Fn = .identity,
     args: []const Form = &.{},
@@ -260,6 +259,49 @@ fn floatOf(f: Form) ?f64 {
     return std.fmt.parseFloat(f64, t.text) catch null;
 }
 
+fn ratio(f: Form) bool {
+    const t = atomToken(f) orelse return false;
+    return mem.findScalar(u8, t.text, '/') != null;
+}
+
+/// 1N, a BigInt, and 1.5M, a BigDecimal.
+fn suffixed(f: Form) bool {
+    const t = atomToken(f) orelse return false;
+    return t.text.len > 1 and (t.text[t.text.len - 1] == 'N' or t.text[t.text.len - 1] == 'M');
+}
+
+/// The digits of a number token, without its N or M.
+fn numText(f: Form) ?[]const u8 {
+    const t = atomToken(f) orelse return null;
+    if (t.tag != .integer and t.tag != .float) return null;
+    return if (suffixed(f)) t.text[0 .. t.text.len - 1] else t.text;
+}
+
+/// A number as near a float as needed to compare it with zero: 1N, 0x1F,
+/// 2/3 and 1.5M included.
+fn numOf(f: Form) ?f64 {
+    const s = numText(f) orelse return null;
+    if (mem.findScalar(u8, s, '/')) |k| {
+        const n = std.fmt.parseFloat(f64, s[0..k]) catch return null;
+        const d = std.fmt.parseFloat(f64, s[k + 1 ..]) catch return null;
+        return n / d;
+    }
+    if (std.fmt.parseInt(i64, s, 0)) |v| return @floatFromInt(v) else |_| {}
+    return std.fmt.parseFloat(f64, s) catch null;
+}
+
+/// Whether an integer is odd; null for what is not an integer.
+fn oddOf(f: Form) ?bool {
+    const t = atomToken(f) orelse return null;
+    if (t.tag != .integer or ratio(f)) return null;
+    const s = numText(f).?;
+    if (std.fmt.parseInt(i64, s, 0)) |v| return @mod(v, 2) == 1 else |_| {}
+    // Past 64 bits, in decimal: the last digit says.
+    const last = s[s.len - 1];
+    if (last < '0' or last > '9') return null;
+    return (last - '0') % 2 == 1;
+}
+
 fn stringBody(f: Form) ?[]const u8 {
     const t = atomToken(f) orelse return null;
     return if (t.tag == .string) t.text[1 .. t.text.len - 1] else null;
@@ -316,6 +358,19 @@ fn truthy(f: Form) bool {
     if (f == .none) return false;
     const t = atomToken(f) orelse return true;
     return t.tag != .kw_nil and t.tag != .kw_false;
+}
+
+/// Item ranges a traversal removes, last first, for removeRanges.
+const Gone = std.ArrayList([2]u32);
+
+/// Whether x is orig turned into a Coll, unchanged: the same text, so the
+/// gaps around it need no repair.
+fn materializedFrom(x: Form, orig: Form) bool {
+    const o = switch (orig) {
+        .src => |v| v,
+        else => return false,
+    };
+    return x == .coll and x.coll.head.len > 0 and x.coll.head.ptr == o.doc.src.ptr + o.doc.starts[o.tok];
 }
 
 const blank_chars = " \t\r\n,";
@@ -399,6 +454,20 @@ pub const Engine = struct {
                 try out.add(self.a, c.close);
             },
         }
+    }
+
+    /// A copy of f that later edits to f do not reach. O(what is materialized).
+    fn clone(self: *Engine, f: Form) Error!Form {
+        const c = switch (f) {
+            .coll => |c| c,
+            else => return f,
+        };
+        const n = try self.a.create(Coll);
+        n.* = c.*;
+        n.items = .empty;
+        try n.items.ensureTotalCapacity(self.a, c.items.items.len);
+        for (c.items.items) |it| n.items.appendAssumeCapacity(.{ .gap = it.gap, .form = try self.clone(it.form), .discard = it.discard });
+        return .{ .coll = n };
     }
 
     pub fn textOf(self: *Engine, f: Form) Error![]const u8 {
@@ -674,6 +743,9 @@ pub const Engine = struct {
                 if (found.items.len == 0) return self.select(d.nf, rest, out);
                 for (found.items) |x| try self.select(x, rest, out);
             },
+            .both => |branches| for (branches) |b| {
+                try self.select(f, try mem.concat(self.a, Step, &.{ b, rest }), out);
+            },
             .each, .indexed, .nth => {
                 const kind = kindOf(f);
                 if (kind == .atom) return;
@@ -845,10 +917,48 @@ pub const Engine = struct {
     /// Removes items a..b (one entry) and joins the text around them. Comments
     /// stay, except one that ends the removed entry's own line.
     fn removeRange(self: *Engine, c: *Coll, a: usize, b: usize) Error!void {
+        try self.unlink(c, a, if (b + 1 < c.items.items.len) b + 1 else null);
+        try c.items.replaceRange(self.a, a, b - a + 1, &.{});
+    }
+
+    /// Removes the item ranges, given last first, in one pass: what
+    /// removeRange one after another from the last would leave, in O(items).
+    fn removeRanges(self: *Engine, c: *Coll, ranges: []const [2]u32) Error!void {
+        if (ranges.len == 0) return;
+        const len = c.items.items.len;
+        var after: ?usize = null;
+        var prev_start: usize = len;
+        for (ranges) |r| {
+            // The first item after the range that stays.
+            const next: ?usize = if (r[1] + 1 >= len) null else if (r[1] + 1 == prev_start) after else r[1] + 1;
+            try self.unlink(c, r[0], next);
+            after = next;
+            prev_start = r[0];
+        }
+        var w: usize = 0;
+        var i: usize = 0;
+        var k = ranges.len;
+        while (i < len) {
+            if (k > 0 and i == ranges[k - 1][0]) {
+                i = ranges[k - 1][1] + 1;
+                k -= 1;
+                continue;
+            }
+            c.items.items[w] = c.items.items[i];
+            w += 1;
+            i += 1;
+        }
+        c.items.shrinkRetainingCapacity(w);
+    }
+
+    /// The text around items a..(the next item) joined as it reads once they are gone,
+    /// written to item next (the first after them that stays) or the tail.
+    /// Items before a are still there.
+    fn unlink(self: *Engine, c: *Coll, a: usize, next: ?usize) Error!void {
         const items = c.items.items;
         const gb = items[a].gap;
-        const has_next = b + 1 < items.len;
-        var ga = if (has_next) items[b + 1].gap else c.tail;
+        const has_next = next != null;
+        var ga = if (next) |n| items[n].gap else c.tail;
         const own_line = hasNl(gb) or a == 0;
         if (own_line) {
             const line = ga[0 .. mem.findScalar(u8, ga, '\n') orelse ga.len];
@@ -877,12 +987,52 @@ pub const Engine = struct {
                 joined = if (kept.len == 0) ga else try self.cat(&.{ kept, "\n", ga });
             }
         }
-        try c.items.replaceRange(self.a, a, b - a + 1, &.{});
-        if (has_next) {
-            c.items.items[a].gap = if (a > 0 and joined.len == 0) " " else joined;
+        if (next) |n| {
+            items[n].gap = if (a > 0 and joined.len == 0) " " else joined;
         } else {
-            c.tail = if (c.items.items.len == 0 and isBlank(joined)) "" else joined;
+            c.tail = if (a == 0 and isBlank(joined)) "" else joined;
         }
+    }
+
+    /// Removes the members of set c equal to one before them: a write into
+    /// members can make two the same, and the set keeps one, as conj would.
+    /// O(members), and O(compound members squared) for the compound ones.
+    fn dedupe(self: *Engine, c: *Coll) Error!void {
+        var atoms: std.StringHashMapUnmanaged(void) = .empty;
+        var colls: std.ArrayList(Form) = .empty;
+        var gone: Gone = .empty;
+        for (try self.vals(c)) |idx| {
+            const f = c.items.items[idx].form;
+            if (try self.seenBefore(&atoms, &colls, f)) try gone.append(self.a, .{ idx, idx });
+        }
+        mem.reverse([2]u32, gone.items);
+        try self.removeRanges(c, gone.items);
+    }
+
+    /// Fails when two keys of map c read the same, which a rename can make.
+    fn checkKeys(self: *Engine, c: *Coll) Error!void {
+        var atoms: std.StringHashMapUnmanaged(void) = .empty;
+        var colls: std.ArrayList(Form) = .empty;
+        const vi = try self.vals(c);
+        var k: usize = 0;
+        while (k < vi.len) : (k += 2) {
+            const f = try self.qualified(c.ns, c.items.items[vi[k]].form);
+            if (try self.seenBefore(&atoms, &colls, f)) return self.fail("{s} would be a key of the map twice", .{try self.textOf(f)});
+        }
+    }
+
+    /// Whether a form equal to f was seen already; records f. Atoms go by
+    /// their tags and spelling, which is what eql compares for them.
+    fn seenBefore(self: *Engine, atoms: *std.StringHashMapUnmanaged(void), colls: *std.ArrayList(Form), f: Form) Error!bool {
+        if (kindOf(f) == .atom) {
+            const key = try self.cat(&.{ try self.tagsOf(f), "\x00", atomText(f) });
+            return (try atoms.getOrPut(self.a, key)).found_existing;
+        }
+        for (colls.items) |g| {
+            if (try self.eql(f, g)) return true;
+        }
+        try colls.append(self.a, f);
+        return false;
     }
 
     /// Applies leaf to what path names under slot. A PATH op creates the maps a
@@ -909,25 +1059,36 @@ pub const Engine = struct {
             .seg => |seg| return self.transformSeg(slot, seg, rest, leaf),
             .when => |p| return if (try self.holds(p, slot.*)) self.transform(slot, rest, leaf) else .keep,
             .default => |d| return self.transform(slot, try mem.concat(self.a, Step, &.{ d.path, rest }), leaf),
+            .both => |branches| {
+                var outcome: Outcome = .keep;
+                for (branches) |b| switch (try self.transform(slot, try mem.concat(self.a, Step, &.{ b, rest }), leaf)) {
+                    .keep => {},
+                    .replaced => outcome = .replaced,
+                    .delete => return .delete,
+                };
+                return outcome;
+            },
             .each, .indexed, .nth => {},
         }
         if (isNil(slot.*) or kindOf(slot.*) == .atom) return .keep;
         const c = try self.materialize(slot);
         const vi = try self.vals(c);
-        // Backwards: a removal leaves the indexes before it valid.
+        var gone: Gone = .empty;
+        var renamed = false;
+        // Backwards, so the removals come last first.
         switch (path[0]) {
             .each => if (c.kind == .map) {
                 if (vi.len % 2 != 0) return self.oddMap();
                 var k = vi.len / 2;
                 while (k > 0) {
                     k -= 1;
-                    try self.applyPair(c, vi[2 * k], 0, vi[2 * k + 1], rest, leaf);
+                    if (try self.applyPair(c, vi[2 * k], 0, vi[2 * k + 1], rest, leaf, &gone)) renamed = true;
                 }
             } else {
                 var k = vi.len;
                 while (k > 0) {
                     k -= 1;
-                    try self.applyAt(c, vi[k], vi[k], rest, leaf);
+                    try self.applyAt(c, vi[k], vi[k], rest, leaf, &gone);
                 }
             },
             .indexed => {
@@ -935,7 +1096,7 @@ pub const Engine = struct {
                 var k = vi.len;
                 while (k > 0) {
                     k -= 1;
-                    try self.applyPair(c, null, k, vi[k], rest, leaf);
+                    _ = try self.applyPair(c, null, k, vi[k], rest, leaf, &gone);
                 }
             },
             .nth => |n| {
@@ -944,11 +1105,14 @@ pub const Engine = struct {
                 const idx = if (n < 0) n + count else n;
                 if (idx >= 0 and idx < count) {
                     const vidx = vi[@intCast(idx)];
-                    try self.applyAt(c, vidx, vidx, rest, leaf);
+                    try self.applyAt(c, vidx, vidx, rest, leaf, &gone);
                 }
             },
             else => unreachable,
         }
+        try self.removeRanges(c, gone.items);
+        if (renamed) try self.checkKeys(c);
+        if (c.kind == .set) try self.dedupe(c);
         return .keep;
     }
 
@@ -956,36 +1120,49 @@ pub const Engine = struct {
     /// item ki, or (ki null) element vidx of a sequence as [n element]. What
     /// comes back is written to the entry: a new key renames it, and a pair a
     /// delete left short removes it. The index of an element cannot change.
-    fn applyPair(self: *Engine, c: *Coll, ki: ?usize, n: usize, vidx: usize, rest: []const Step, leaf: Leaf) Error!void {
-        const key: Form = if (ki) |i| try self.qualified(c.ns, c.items.items[i].form) else try self.intAtom(n);
+    /// Returns whether the key may have changed, which checkKeys settles once
+    /// the traversal is done.
+    fn applyPair(self: *Engine, c: *Coll, ki: ?usize, n: usize, vidx: usize, rest: []const Step, leaf: Leaf, gone: *Gone) Error!bool {
+        const raw: Form = if (ki) |i| c.items.items[i].form else .none;
+        const key: Form = if (ki != null) try self.qualified(c.ns, raw) else try self.intAtom(n);
         const val = c.items.items[vidx].form;
         var pair = try self.seqOf(.vector, &.{ key, val });
-        const first = ki orelse vidx;
-        if (try self.transform(&pair, rest, leaf) == .delete) return self.removeRange(c, first, vidx);
+        const range: [2]u32 = .{ @intCast(ki orelse vidx), @intCast(vidx) };
+        if (try self.transform(&pair, rest, leaf) == .delete) {
+            try gone.append(self.a, range);
+            return false;
+        }
         const bad = "an entry is a [key value] vector, not {s}";
         if (kindOf(pair) != .vector) return self.fail(bad, .{try self.textOf(pair)});
         var it = Kids.of(pair).?;
         const nk = try it.next();
         const nv = try it.next();
         if (nv == null or (try it.next()) != null) {
-            if (leaf == .delete and nv == null) return self.removeRange(c, first, vidx);
+            if (leaf == .delete and nv == null) {
+                try gone.append(self.a, range);
+                return false;
+            }
             return self.fail(bad, .{try self.textOf(pair)});
         }
+        var moved = false;
         if (!same(nk.?, key) and !try self.eql(nk.?, key)) {
             const i = ki orelse return self.fail("indexed: the index of an element cannot change", .{});
-            const vals_ = try self.vals(c);
-            var k: usize = 0;
-            while (k < vals_.len) : (k += 2) {
-                if (vals_[k] != i and try self.keyEql(nk.?, c.items.items[vals_[k]].form, c.ns))
-                    return self.fail("{s} is a key of the map already", .{try self.textOf(nk.?)});
-            }
-            c.items.items[i].form = try self.keyFor(c, nk.?);
-            fixGaps(c, i);
+            const stored = try self.keyFor(c, nk.?);
+            if (!try self.eql(try self.qualified(c.ns, stored), nk.?))
+                return self.fail("{s} cannot be written as a key of this #:{s} map", .{ try self.textOf(nk.?), c.ns.? });
+            c.items.items[i].form = stored;
+            if (!materializedFrom(stored, raw)) fixGaps(c, i);
+            moved = true;
+        } else if (nk.? == .coll) {
+            // A key materialized before is shared with the pair and may have
+            // been edited in place.
+            moved = ki != null;
         }
         if (!same(nv.?, val)) {
             c.items.items[vidx].form = nv.?;
-            fixGaps(c, vidx);
+            if (!materializedFrom(nv.?, val)) fixGaps(c, vidx);
         }
+        return moved;
     }
 
     /// transform where the next step is a PATH segment.
@@ -1015,21 +1192,24 @@ pub const Engine = struct {
         };
         switch (cls) {
             .wildcard, .match => {
-                // Backwards: a removal leaves the indexes before it valid.
+                // Backwards, so the removals come last first.
+                var gone: Gone = .empty;
                 var k = vi.len / stride;
                 while (k > 0) {
                     k -= 1;
                     const first = vi[k * stride];
                     const vidx = vi[k * stride + stride - 1];
                     if (cls == .match and !try self.matches(c.items.items[vidx].form, seg)) continue;
-                    try self.applyAt(c, first, vidx, rest, leaf);
+                    try self.applyAt(c, first, vidx, rest, leaf, &gone);
                 }
+                try self.removeRanges(c, gone.items);
+                if (c.kind == .set) try self.dedupe(c);
             },
             .key => {
                 var k: usize = 0;
                 while (k < vi.len) : (k += 2) {
                     if (!try self.keyEql(seg, c.items.items[vi[k]].form, c.ns)) continue;
-                    try self.applyAt(c, vi[k], vi[k + 1], rest, leaf);
+                    try self.applyAt(c, vi[k], vi[k + 1], rest, leaf, null);
                     return .keep;
                 }
                 if (leaf == .delete or !self.create) return .keep;
@@ -1042,7 +1222,7 @@ pub const Engine = struct {
                 const idx = if (n < 0) n + count else n;
                 if (idx >= 0 and idx < count) {
                     const vidx = vi[@intCast(idx)];
-                    try self.applyAt(c, vidx, vidx, rest, leaf);
+                    try self.applyAt(c, vidx, vidx, rest, leaf, null);
                 } else if (leaf == .delete or !self.create) {
                     // Nothing there to remove or change.
                 } else if (idx == count) {
@@ -1056,6 +1236,12 @@ pub const Engine = struct {
             .member => {
                 for (vi) |vidx| {
                     if (!try self.eql(c.items.items[vidx].form, seg)) continue;
+                    if (!self.create) {
+                        // A lens writes a member in place; the set keeps one of equal ones.
+                        try self.applyAt(c, vidx, vidx, rest, leaf, null);
+                        try self.dedupe(c);
+                        return .keep;
+                    }
                     if (leaf != .delete or rest.len != 0)
                         return self.fail("a set member cannot be changed in place: dissoc-in it and conj the new one", .{});
                     try self.removeRange(c, vidx, vidx);
@@ -1067,12 +1253,13 @@ pub const Engine = struct {
         return .keep;
     }
 
-    /// transform on the value at item vidx of c, whose entry starts at item first.
-    fn applyAt(self: *Engine, c: *Coll, first: usize, vidx: usize, rest: []const Step, leaf: Leaf) Error!void {
+    /// transform on the value at item vidx of c, whose entry starts at item
+    /// first. A removal goes to gone when there is one, for removeRanges.
+    fn applyAt(self: *Engine, c: *Coll, first: usize, vidx: usize, rest: []const Step, leaf: Leaf, gone: ?*Gone) Error!void {
         switch (try self.transform(&c.items.items[vidx].form, rest, leaf)) {
             .keep => {},
             .replaced => fixGaps(c, vidx),
-            .delete => try self.removeRange(c, first, vidx),
+            .delete => if (gone) |g| try g.append(self.a, .{ @intCast(first), @intCast(vidx) }) else try self.removeRange(c, first, vidx),
         }
     }
 
@@ -1306,23 +1493,8 @@ pub const Engine = struct {
         return list.items;
     }
 
-    fn only(self: *Engine, path: []const Step) Error!Lens {
-        const l = try self.a.alloc([]const Step, 1);
-        l[0] = path;
-        return l;
-    }
-
-    fn steps(self: *Engine, path: []const Step) Error!Lens {
-        return self.only(try self.a.dupe(Step, path));
-    }
-
-    /// Every path of x followed by every path of y: (combine x y).
-    fn combine(self: *Engine, x: Lens, y: Lens) Error!Lens {
-        const l = try self.a.alloc([]const Step, x.len * y.len);
-        for (x, 0..) |p, i| {
-            for (y, 0..) |q, j| l[i * y.len + j] = try mem.concat(self.a, Step, &.{ p, q });
-        }
-        return l;
+    fn steps(self: *Engine, path: []const Step) Error![]const Step {
+        return self.a.dupe(Step, path);
     }
 
     fn formsOf(self: *Engine, f: Form) Error![]const Form {
@@ -1334,11 +1506,11 @@ pub const Engine = struct {
 
     /// A lens form as the paths it walks. The names are traversy's
     /// (github.com/ctford/traversy); a vector is (in VECTOR).
-    fn lensOf(self: *Engine, f: Form) Error!Lens {
-        if (kindOf(f) == .vector) return self.only(try self.pathOf(f));
+    fn lensOf(self: *Engine, f: Form) Error![]const Step {
+        if (kindOf(f) == .vector) return self.pathOf(f);
         if (symbolName(f)) |name| {
-            if (mem.eql(u8, name, "it")) return self.only(&.{});
-            if (mem.eql(u8, name, "nothing")) return &.{};
+            if (mem.eql(u8, name, "it")) return &.{};
+            if (mem.eql(u8, name, "nothing")) return self.steps(&.{.{ .both = &.{} }});
             if (mem.eql(u8, name, "each") or mem.eql(u8, name, "all-entries")) return self.steps(&.{.each});
             if (mem.eql(u8, name, "all-values")) return self.steps(&.{ .each, .{ .seg = try self.intAtom(1) } });
             if (mem.eql(u8, name, "all-keys")) return self.steps(&.{ .each, .{ .seg = try self.intAtom(0) } });
@@ -1360,7 +1532,7 @@ pub const Engine = struct {
             const path: []const Step = if (name[0] == 'i') try self.pathOf(r[0]) else try self.a.dupe(Step, &.{.{
                 .nth = intOf(r[0]) orelse return self.fail("xth takes an index, not {s}", .{try self.textOf(r[0])}),
             }});
-            if (r.len == 1) return self.only(path);
+            if (r.len == 1) return path;
             return self.steps(&.{.{ .default = .{ .path = path, .nf = r[1] } }});
         }
         if (mem.eql(u8, name, "conditionally") or mem.eql(u8, name, "only") or mem.eql(u8, name, "select-entries")) {
@@ -1380,12 +1552,11 @@ pub const Engine = struct {
         const par = mem.eql(u8, name, "both") or mem.eql(u8, name, "+>");
         if (seq or par) {
             if (name.len > 2 and r.len != 2) return self.fail("{s} takes two lenses", .{name});
-            var acc: Lens = if (seq) try self.only(&.{}) else &.{};
-            for (r) |x| {
-                const l = try self.lensOf(x);
-                acc = if (seq) try self.combine(acc, l) else try mem.concat(self.a, []const Step, &.{ acc, l });
-            }
-            return acc;
+            const parts = try self.a.alloc([]const Step, r.len);
+            for (r, parts) |x, *p| p.* = try self.lensOf(x);
+            // One inside the other is one path; side by side branches at the focus.
+            if (seq) return mem.concat(self.a, Step, parts);
+            return self.steps(&.{.{ .both = parts }});
         }
         return self.fail("no lens {s} (see sedn --help)", .{name});
     }
@@ -1463,8 +1634,10 @@ pub const Engine = struct {
             .@"keyword?" => tag == .keyword or tag == .auto_keyword,
             .@"symbol?" => tag == .symbol,
             .@"number?" => tag == .integer or tag == .float,
-            .@"integer?", .@"int?" => tag == .integer,
-            .@"float?", .@"double?" => tag == .float,
+            // The lexer's integers include ratios and 1N, its floats 1.5M.
+            .@"integer?" => tag == .integer and !ratio(f),
+            .@"int?" => tag == .integer and !ratio(f) and !suffixed(f),
+            .@"float?", .@"double?" => tag == .float and !suffixed(f),
             .@"map?" => kindOf(f) == .map,
             .@"vector?" => kindOf(f) == .vector,
             .@"list?", .@"seq?" => kindOf(f) == .list,
@@ -1473,11 +1646,11 @@ pub const Engine = struct {
             .@"empty?", .@"not-empty" => (try self.isEmpty(f)) == (n == .@"empty?"),
             .identity => truthy(f),
             .@"odd?", .@"even?" => {
-                const x = intOf(f) orelse return self.fail("{t} takes an integer, not {s}", .{ n, try self.textOf(f) });
-                return (@mod(x, 2) == 1) == (n == .@"odd?");
+                const odd = oddOf(f) orelse return self.fail("{t} takes an integer, not {s}", .{ n, try self.textOf(f) });
+                return odd == (n == .@"odd?");
             },
             .@"pos?", .@"neg?", .@"zero?" => {
-                const x = floatOf(f) orelse return self.fail("{t} takes a number, not {s}", .{ n, try self.textOf(f) });
+                const x = numOf(f) orelse return self.fail("{t} takes a number, not {s}", .{ n, try self.textOf(f) });
                 return switch (n) {
                     .@"pos?" => x > 0,
                     .@"neg?" => x < 0,
@@ -1522,17 +1695,17 @@ pub const Engine = struct {
             const r = list.items;
             if (mem.eql(u8, name, "get-in")) {
                 if (r.len != 1) return self.fail("get-in takes a path", .{});
-                try ops.append(self.a, .{ .kind = .get, .paths = try self.only(try self.pathOf(r[0])) });
+                try ops.append(self.a, .{ .kind = .get, .path = try self.pathOf(r[0]) });
                 narrows = true;
             } else if (mem.eql(u8, name, "view") or mem.eql(u8, name, "view-single")) {
                 if (r.len != 1) return self.fail("{s} takes a lens", .{name});
-                try ops.append(self.a, .{ .kind = .get, .paths = try self.lensOf(r[0]), .lens = true, .single = name.len > 4 });
+                try ops.append(self.a, .{ .kind = .get, .path = try self.lensOf(r[0]), .lens = true, .single = name.len > 4 });
                 narrows = true;
             } else if (mem.eql(u8, name, "update")) {
                 if (r.len < 2) return self.fail("update takes a lens and a function", .{});
                 const lens = try self.lensOf(r[0]);
                 if (kindOf(r[1]) != .list) {
-                    try ops.append(self.a, .{ .kind = .call, .paths = lens, .f = try self.fnOf("update", r[1]), .args = r[2..], .lens = true });
+                    try ops.append(self.a, .{ .kind = .call, .path = lens, .f = try self.fnOf("update", r[1]), .args = r[2..], .lens = true });
                     continue;
                 }
                 // (update LENS (put V)), (update LENS (F ARG...))
@@ -1541,27 +1714,27 @@ pub const Engine = struct {
                 if (call_.len == 0) return self.fail("update: () is not a function", .{});
                 if (isSymbol(call_[0], "put")) {
                     if (call_.len != 2) return self.fail("put takes a value", .{});
-                    try ops.append(self.a, .{ .kind = .set, .paths = lens, .value = call_[1], .lens = true });
+                    try ops.append(self.a, .{ .kind = .set, .path = lens, .value = call_[1], .lens = true });
                 } else {
-                    try ops.append(self.a, .{ .kind = .call, .paths = lens, .f = try self.fnOf("update", call_[0]), .args = call_[1..], .lens = true });
+                    try ops.append(self.a, .{ .kind = .call, .path = lens, .f = try self.fnOf("update", call_[0]), .args = call_[1..], .lens = true });
                 }
             } else if (mem.eql(u8, name, "delete")) {
                 if (r.len != 1) return self.fail("delete takes a lens", .{});
-                try ops.append(self.a, .{ .kind = .delete, .paths = try self.lensOf(r[0]), .lens = true });
+                try ops.append(self.a, .{ .kind = .delete, .path = try self.lensOf(r[0]), .lens = true });
             } else if (mem.eql(u8, name, "assoc-in")) {
                 if (r.len != 2) return self.fail("assoc-in takes a path and a value", .{});
-                try ops.append(self.a, .{ .kind = .set, .paths = try self.only(try self.pathOf(r[0])), .value = r[1] });
+                try ops.append(self.a, .{ .kind = .set, .path = try self.pathOf(r[0]), .value = r[1] });
             } else if (mem.eql(u8, name, "dissoc-in")) {
                 if (r.len != 1) return self.fail("dissoc-in takes a path", .{});
                 const path = try self.pathOf(r[0]);
                 if (path.len == 0) return self.fail("dissoc-in takes a path that names something", .{});
-                try ops.append(self.a, .{ .kind = .delete, .paths = try self.only(path) });
+                try ops.append(self.a, .{ .kind = .delete, .path = path });
             } else if (mem.eql(u8, name, "update-in")) {
                 if (r.len < 2) return self.fail("update-in takes a path and a function", .{});
-                try ops.append(self.a, .{ .kind = .call, .paths = try self.only(try self.pathOf(r[0])), .f = try self.fnOf("update-in", r[1]), .args = r[2..] });
+                try ops.append(self.a, .{ .kind = .call, .path = try self.pathOf(r[0]), .f = try self.fnOf("update-in", r[1]), .args = r[2..] });
             } else {
                 const f = std.meta.stringToEnum(Fn, name) orelse return self.fail("program: no op {s} (see sedn --help)", .{name});
-                try ops.append(self.a, .{ .kind = .call, .paths = try self.only(&.{}), .f = f, .args = r });
+                try ops.append(self.a, .{ .kind = .call, .path = &.{}, .f = f, .args = r });
             }
         }
         if (ops.items.len == 0) return self.fail("program: no op", .{});
@@ -1575,6 +1748,8 @@ pub const Engine = struct {
         var cur: std.ArrayList(Form) = .empty;
         try cur.append(self.a, root);
         var outcome: Outcome = .keep;
+        // Selected values can share collections: (view (both it it)).
+        var shared = false;
         defer self.create = true;
         for (prog.ops) |op| {
             self.create = !op.lens;
@@ -1583,11 +1758,12 @@ pub const Engine = struct {
                     var next: std.ArrayList(Form) = .empty;
                     for (cur.items) |f| {
                         const before = next.items.len;
-                        for (op.paths) |p| try self.select(f, p, &next);
+                        try self.select(f, op.path, &next);
                         const n = next.items.len - before;
                         if (op.single and n != 1) return self.fail("view-single found {d} foci, but expected exactly 1", .{n});
                     }
                     cur = next;
+                    shared = cur.items.len > 1;
                 },
                 .set, .call, .delete => {
                     const leaf: Leaf = switch (op.kind) {
@@ -1595,20 +1771,26 @@ pub const Engine = struct {
                         .call => .{ .call = .{ .f = op.f, .args = op.args } },
                         else => .delete,
                     };
-                    var i: usize = 0;
-                    while (i < cur.items.len) {
-                        const gone = for (op.paths) |p| {
-                            switch (try self.transform(&cur.items[i], p, leaf)) {
-                                .keep => {},
-                                .replaced => outcome = .replaced,
-                                .delete => break true,
-                            }
-                        } else false;
-                        if (gone) {
-                            _ = cur.orderedRemove(i);
-                            outcome = .delete;
-                        } else i += 1;
+                    if (shared) {
+                        for (cur.items) |*x| x.* = try self.clone(x.*);
+                        shared = false;
                     }
+                    var kept: usize = 0;
+                    for (cur.items) |*slot| {
+                        // The placeholder of an empty document is no focus for a lens.
+                        if (op.lens and slot.* == .none) continue;
+                        switch (try self.transform(slot, op.path, leaf)) {
+                            .keep => {},
+                            .replaced => outcome = .replaced,
+                            .delete => {
+                                outcome = .delete;
+                                continue;
+                            },
+                        }
+                        cur.items[kept] = slot.*;
+                        kept += 1;
+                    }
+                    cur.shrinkRetainingCapacity(kept);
                 },
             }
         }
@@ -1658,23 +1840,20 @@ pub const Engine = struct {
                 t.tail = "\n";
             }
         } else {
-            var gone: std.ArrayList(u32) = .empty;
+            var gone: Gone = .empty;
             for (vi) |i| {
                 outs.clearRetainingCapacity();
                 const outcome = try self.run(prog, t.items.items[i].form, &outs);
                 if (outs.items.len == 0) {
                     // A delete took the whole form.
-                    try gone.append(self.a, i);
+                    try gone.append(self.a, .{ i, i });
                     continue;
                 }
                 t.items.items[i].form = outs.items[0];
                 if (outcome == .replaced and outs.items[0] != .coll) fixGaps(t, i);
             }
-            var k = gone.items.len;
-            while (k > 0) {
-                k -= 1;
-                try self.removeRange(t, gone.items[k], gone.items[k]);
-            }
+            mem.reverse([2]u32, gone.items);
+            try self.removeRanges(t, gone.items);
         }
         try self.render(.{ .coll = t }, out);
         return 1;
