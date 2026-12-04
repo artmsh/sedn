@@ -494,6 +494,34 @@ test "lenses: numbers read exactly" {
     try t("(view (only neg?))", "[1E-400M -0.0 -2/3 -1.5e3 -1E-400M]", "-2/3\n-1.5e3\n-1E-400M\n");
 }
 
+test "lenses: a lens delete inside keys is checked once its removals are made" {
+    try fails("(update (*> all-keys [0]) inc) (delete (*> all-keys [0]))", "{[0 9] :a [1 9] :b}", "[9] would be a key of the map twice");
+    try t("(delete (*> all-keys [0]))", "{[1 2] :a}", "{[2] :a}");
+    try t("(delete (*> all-keys [0]))", "{[1 2]{}}", "{[2]{}}");
+}
+
+test "lenses: members and keys by value, nested sets included" {
+    try t("(update [:x] (put 36rAN))", "#{10 :x}", "#{10 36rAN}");
+    try t("(update (only #{[2]}) (put [+1]))", "#{[1] [2]}", "#{[1]}");
+    try t("(update (only #{[2]}) (put (1)))", "#{[1] [2]}", "#{[1]}");
+    try t("(update (only #{1.0}) (put -0.0))", "#{0.0 1.0}", "#{0.0}");
+    try t("(update (only #{{:a 1}}) (put {:x/b 2}))", "#{{:a 1} #:x{:b 2}}", "#{{:x/b 2}}");
+    try t("(delete (+> [:x] (*> (xth 0) each [:b])))", "#{#{{:a 1 :b 1} {:a 1}} :x}", "#{#{{:a 1}}}");
+    try t("(update (only #{1}) (put ##NaN))", "#{##NaN 1}", "#{##NaN ##NaN}");
+}
+
+test "lenses: ##NaN and the infinities" {
+    try t("(delete (only zero?))", "[##NaN ##Inf ##-Inf 0]", "[##NaN ##Inf ##-Inf]");
+    try t("(view (only neg?))", "[##NaN ##Inf ##-Inf 0]", "##-Inf\n");
+    try t("(view (only pos?))", "[##NaN ##Inf ##-Inf 0]", "##Inf\n");
+}
+
+test "lenses: an empty document gives a view nothing" {
+    try t("(view (conditionally odd?))", "", "");
+    try t("(view it)", ";; c\n", "");
+    try fails("(view-single it)", "", "found 0 foci");
+}
+
 const Path = struct { text: []const u8, index: bool };
 
 /// Every path of f that a program can spell: map keys that are plain atoms and

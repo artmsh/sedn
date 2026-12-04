@@ -298,11 +298,16 @@ fn intText(text: []const u8) ?i128 {
         neg = t[0] == '-';
         t = t[1..];
     }
-    if (t.len > 1 and t[t.len - 1] == 'N') t = t[0 .. t.len - 1];
     var base: u8 = 10;
     if (mem.findAny(u8, t, "rR")) |k| {
+        // 36rAN: N is a digit here, not the BigInt suffix.
         base = std.fmt.parseInt(u8, t[0..k], 10) catch return null;
         t = t[k + 1 ..];
+    } else if (t.len > 1 and t[t.len - 1] == 'N') {
+        t = t[0 .. t.len - 1];
+    }
+    if (base != 10) {
+        // The radix is set.
     } else if (t.len > 2 and t[0] == '0' and (t[1] == 'x' or t[1] == 'X')) {
         base = 16;
         t = t[2..];
@@ -321,11 +326,15 @@ fn intValue(f: Form) ?i128 {
     return intText(t.text);
 }
 
-/// -1, 0 or 1, exactly, for any number token: no conversion to a float, so
-/// 1E-400M is not zero.
-fn signOf(f: Form) ?i2 {
+const Sign = enum { neg, zero, pos, nan };
+
+/// The sign of any number token, exactly: no conversion to a float, so
+/// 1E-400M is not zero. ##NaN has none.
+fn signOf(f: Form) ?Sign {
     const t = atomToken(f) orelse return null;
     if (t.tag != .integer and t.tag != .float) return null;
+    if (mem.find(u8, t.text, "NaN") != null) return .nan;
+    if (mem.find(u8, t.text, "Inf") != null) return if (mem.findScalar(u8, t.text, '-') != null) .neg else .pos;
     var s = t.text;
     var neg = false;
     if (s.len > 0 and (s[0] == '+' or s[0] == '-')) {
@@ -347,8 +356,8 @@ fn signOf(f: Form) ?i2 {
             if (ch >= '1' and ch <= '9') nonzero = true;
         }
     }
-    if (!nonzero) return 0;
-    return if (neg) -1 else 1;
+    if (!nonzero) return .zero;
+    return if (neg) .neg else .pos;
 }
 
 /// Whether an integer is odd; null for what is not an integer.
@@ -425,6 +434,10 @@ const Gone = std.ArrayList([2]u32);
 
 const Pending = struct { c: *Coll, r: [2]u32 };
 
+fn textLess(_: void, x: []const u8, y: []const u8) bool {
+    return mem.lessThan(u8, x, y);
+}
+
 fn pendingLess(_: void, x: Pending, y: Pending) bool {
     if (x.c != y.c) return @intFromPtr(x.c) < @intFromPtr(y.c);
     return x.r[0] > y.r[0];
@@ -473,6 +486,8 @@ pub const Engine = struct {
     pending: ?*std.ArrayList(Pending) = null,
     /// Under a lens delete: the sets written into, deduped after the removals.
     sets: ?*std.ArrayList(*Coll) = null,
+    /// Under a lens delete: the maps whose keys it reached, checked after.
+    maps: ?*std.ArrayList(*Coll) = null,
 
     fn fail(self: *Engine, comptime f: []const u8, args: anytype) Error {
         self.msg = try std.fmt.allocPrint(self.a, f, args);
@@ -1072,32 +1087,33 @@ pub const Engine = struct {
 
     /// Removes the members of set c equal to one before them: a write into
     /// members can make two the same, and the set keeps one, as conj would.
-    /// O(members), and O(compound members squared) for the compound ones.
+    /// O(members), hashing what each reads as.
     fn dedupe(self: *Engine, c: *Coll) Error!void {
-        var atoms: std.StringHashMapUnmanaged(void) = .empty;
-        var colls: std.ArrayList(Form) = .empty;
+        var seen_: std.StringHashMapUnmanaged(void) = .empty;
         var gone: Gone = .empty;
         for (try self.vals(c)) |idx| {
-            const f = c.items.items[idx].form;
-            if (try self.seenBefore(&atoms, &colls, f)) try gone.append(self.a, .{ idx, idx });
+            if (try self.seenBefore(&seen_, c.items.items[idx].form)) try gone.append(self.a, .{ idx, idx });
         }
         mem.reverse([2]u32, gone.items);
         try self.removeRanges(c, gone.items);
-        if (doc_mod.describe(self.a, try self.textOf(.{ .coll = c }), false)) |why| return self.fail("the set would not read back: {s}", .{why});
+    }
+
+    /// Fails when c would not read back: the reader has the last word on
+    /// which keys and members are equal.
+    fn validate(self: *Engine, c: *Coll, what: []const u8) Error!void {
+        if (doc_mod.describe(self.a, try self.textOf(.{ .coll = c }), false)) |why| return self.fail("the {s} would not read back: {s}", .{ what, why });
     }
 
     /// Fails when two keys of map c read the same, which a rename can make.
     fn checkKeys(self: *Engine, c: *Coll) Error!void {
-        var atoms: std.StringHashMapUnmanaged(void) = .empty;
-        var colls: std.ArrayList(Form) = .empty;
+        var seen_: std.StringHashMapUnmanaged(void) = .empty;
         const vi = try self.vals(c);
         var k: usize = 0;
         while (k < vi.len) : (k += 2) {
             const f = try self.qualified(c.ns, c.items.items[vi[k]].form);
-            if (try self.seenBefore(&atoms, &colls, f)) return self.fail("{s} would be a key of the map twice", .{try self.textOf(f)});
+            if (try self.seenBefore(&seen_, f)) return self.fail("{s} would be a key of the map twice", .{try self.textOf(f)});
         }
-        // The reader has the last word on what is equal.
-        if (doc_mod.describe(self.a, try self.textOf(.{ .coll = c }), false)) |why| return self.fail("the keys would not read back: {s}", .{why});
+        try self.validate(c, "keys");
     }
 
     /// What an atom reads as, for telling equal ones apart the way the reader
@@ -1107,8 +1123,12 @@ pub const Engine = struct {
         const tags = try self.tagsOf(f);
         if (tags.len == 0) if (atomToken(f)) |t| switch (t.tag) {
             .integer => if (intValue(f)) |v| return std.fmt.allocPrint(self.a, "i\x00{d}", .{v}),
-            .float => if (!suffixed(f)) {
-                if (std.fmt.parseFloat(f64, t.text)) |v| return std.fmt.allocPrint(self.a, "f\x00{d}", .{v}) else |_| {}
+            .float => {
+                // ##NaN equals nothing, itself included.
+                if (mem.find(u8, t.text, "NaN") != null) return std.fmt.allocPrint(self.a, "nan\x00{d}", .{@intFromPtr(t.text.ptr)});
+                if (!suffixed(f)) if (std.fmt.parseFloat(f64, t.text)) |v| {
+                    return std.fmt.allocPrint(self.a, "f\x00{d}", .{if (v == 0) 0 else v});
+                } else |_| {};
             },
             .string => if (reader.parser.Parser.unescape(self.a, t.text[1 .. t.text.len - 1])) |u| return self.cat(&.{ "s\x00", u }) else |_| {},
             else => {},
@@ -1116,14 +1136,58 @@ pub const Engine = struct {
         return self.cat(&.{ tags, "\x00", atomText(f) });
     }
 
-    /// Whether a form equal to f was seen already; records f.
-    fn seenBefore(self: *Engine, atoms: *std.StringHashMapUnmanaged(void), colls: *std.ArrayList(Form), f: Form) Error!bool {
-        if (kindOf(f) == .atom) return (try atoms.getOrPut(self.a, try self.atomKey(f))).found_existing;
-        for (colls.items) |g| {
-            if (try self.eql(f, g)) return true;
+    /// A text that forms equal as the reader compares them share: atoms by
+    /// atomKey, vectors and lists alike by their elements in order, maps (by
+    /// their keys as they read) and sets by their entries in any order.
+    /// O(the form, and a sort per collection).
+    fn valueKey(self: *Engine, f: Form) Error![]const u8 {
+        const kind = kindOf(f);
+        if (kind == .atom) return self.atomKey(f);
+        const ns = nsOf(f);
+        var tags = try self.tagsOf(f);
+        if (ns) |n| {
+            // #:db{:x 1} is {:db/x 1}: the prefix is in the keys.
+            const pre = try self.cat(&.{ "#:", n });
+            if (mem.find(u8, tags, pre)) |k| tags = try self.cat(&.{ tags[0..k], tags[k + pre.len ..] });
         }
-        try colls.append(self.a, f);
-        return false;
+        var parts: std.ArrayList([]const u8) = .empty;
+        var it = Kids.of(f).?;
+        while (try it.next()) |x| {
+            if (kind == .map) {
+                const v = (try it.next()) orelse return self.oddMap();
+                const k = try self.valueKey(try self.qualified(ns, x));
+                try parts.append(self.a, try std.fmt.allocPrint(self.a, "{d}:{s}{s}", .{ k.len, k, try self.valueKey(v) }));
+            } else try parts.append(self.a, try self.valueKey(x));
+        }
+        if (kind == .map or kind == .set) {
+            mem.sort([]const u8, parts.items, {}, textLess);
+            if (kind == .set) {
+                // A set's members as a set: duplicates inside it count once.
+                var w: usize = 0;
+                for (parts.items, 0..) |p, i| {
+                    if (i > 0 and mem.eql(u8, p, parts.items[w - 1])) continue;
+                    parts.items[w] = p;
+                    w += 1;
+                }
+                parts.shrinkRetainingCapacity(w);
+            }
+        }
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(self.a, tags);
+        try out.appendSlice(self.a, switch (kind) {
+            .vector, .list => "(",
+            .set => "#{",
+            .map => "{",
+            .atom, .top => unreachable,
+        });
+        for (parts.items) |p| try out.print(self.a, "{d}:{s}", .{ p.len, p });
+        try out.append(self.a, ')');
+        return out.items;
+    }
+
+    /// Whether a form equal to f was seen already; records f.
+    fn seenBefore(self: *Engine, seen_: *std.StringHashMapUnmanaged(void), f: Form) Error!bool {
+        return (try seen_.getOrPut(self.a, try self.valueKey(f))).found_existing;
     }
 
     /// Applies leaf to what path names under slot. A PATH op creates the maps a
@@ -1202,7 +1266,7 @@ pub const Engine = struct {
             else => unreachable,
         }
         try self.removeRanges(c, gone.items);
-        if (renamed) try self.checkKeys(c);
+        if (renamed) if (self.maps) |l| try l.append(self.a, c) else try self.checkKeys(c);
         if (c.kind == .set and vi.len > 0) try self.settle(c);
         return .keep;
     }
@@ -1261,10 +1325,11 @@ pub const Engine = struct {
             c.items.items[i].form = stored;
             if (!materializedFrom(stored, raw)) fixGaps(c, i);
             moved = true;
-        } else if (nk.? == .coll) {
-            // A key materialized before is shared with the pair and may have
-            // been edited in place.
-            moved = ki != null;
+        } else if (nk.? == .coll and ki != null) {
+            // The key is a collection that may have been edited in place, or
+            // will be once a lens delete removes what it collected in it.
+            if (!same(nk.?, raw) and materializedFrom(nk.?, raw)) c.items.items[ki.?].form = nk.?;
+            moved = true;
         }
         if (!same(nv.?, val)) {
             c.items.items[vidx].form = nv.?;
@@ -1374,13 +1439,15 @@ pub const Engine = struct {
     /// After a write into the members of set c: keep one of equal members,
     /// now or once a lens delete has made its removals.
     fn settle(self: *Engine, c: *Coll) Error!void {
-        if (self.sets) |s| return s.append(self.a, c);
-        return self.dedupe(c);
+        if (self.sets) |l| return l.append(self.a, c);
+        try self.dedupe(c);
+        try self.validate(c, "set");
     }
 
     /// Makes the removals a lens delete collected, collection by collection,
-    /// then dedupes the sets it wrote into, inner ones first.
-    fn sweep(self: *Engine, pend: []Pending, sets: []const *Coll) Error!void {
+    /// then settles the sets it wrote into and checks the maps whose keys it
+    /// reached.
+    fn sweep(self: *Engine, pend: []Pending, sets: []const *Coll, maps: []const *Coll) Error!void {
         mem.sort(Pending, pend, {}, pendingLess);
         var ranges: Gone = .empty;
         var i: usize = 0;
@@ -1394,7 +1461,11 @@ pub const Engine = struct {
             }
             try self.removeRanges(c, ranges.items);
         }
+        // Every set first, then the reader's word on each: a set inside
+        // another may be settled after it.
         for (sets) |c| try self.dedupe(c);
+        for (sets) |c| try self.validate(c, "set");
+        for (maps) |c| try self.checkKeys(c);
     }
 
     /// transform on the value at item vidx of c, whose entry starts at item
@@ -1796,9 +1867,9 @@ pub const Engine = struct {
             .@"pos?", .@"neg?", .@"zero?" => {
                 const x = signOf(f) orelse return self.fail("{t} takes a number, not {s}", .{ n, try self.textOf(f) });
                 return switch (n) {
-                    .@"pos?" => x > 0,
-                    .@"neg?" => x < 0,
-                    else => x == 0,
+                    .@"pos?" => x == .pos,
+                    .@"neg?" => x == .neg,
+                    else => x == .zero,
                 };
             },
         };
@@ -1902,7 +1973,8 @@ pub const Engine = struct {
                     var next: std.ArrayList(Form) = .empty;
                     for (cur.items) |f| {
                         const before = next.items.len;
-                        try self.select(f, op.path, &next);
+                        // The placeholder of an empty document is no focus for a lens.
+                        if (!(op.lens and f == .none)) try self.select(f, op.path, &next);
                         const n = next.items.len - before;
                         if (op.single and n != 1) return self.fail("view-single found {d} foci, but expected exactly 1", .{n});
                     }
@@ -1921,13 +1993,16 @@ pub const Engine = struct {
                     }
                     var pend: std.ArrayList(Pending) = .empty;
                     var sets: std.ArrayList(*Coll) = .empty;
+                    var maps: std.ArrayList(*Coll) = .empty;
                     if (op.lens and op.kind == .delete) {
                         self.pending = &pend;
                         self.sets = &sets;
+                        self.maps = &maps;
                     }
                     defer {
                         self.pending = null;
                         self.sets = null;
+                        self.maps = null;
                     }
                     var kept: usize = 0;
                     for (cur.items) |*slot| {
@@ -1953,7 +2028,8 @@ pub const Engine = struct {
                     if (self.pending != null) {
                         self.pending = null;
                         self.sets = null;
-                        try self.sweep(pend.items, sets.items);
+                        self.maps = null;
+                        try self.sweep(pend.items, sets.items, maps.items);
                     }
                 },
             }
