@@ -522,6 +522,19 @@ test "lenses: an empty document gives a view nothing" {
     try fails("(view-single it)", "", "found 0 foci");
 }
 
+test "lenses: review round 4" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var e: Engine = .{ .a = arena.allocator() };
+    const binds = [_]engine.Bind{.{ .name = "n", .form = try e.atom("0") }};
+    e.binds = &binds;
+    try testing.expectEqualStrings("[{:n 1} {:n 0}]", try e.runText("(update each (put {:n $n})) (update [0 :n] inc)", "[1 2]"));
+    try testing.expectEqualStrings("[[{:n 1}] [{:n 0}]]", try e.runText("(update each (conj {:n $n})) (update [0 0 :n] inc)", "[[] []]"));
+    try t("(update each identity)", "[{}{}]", "[{}{}]");
+    try t("(update each identity)", "#{8 10r010}", "#{8 10r010}");
+    try t("(update each (put ##NaN))", "#{1 2}", "#{##NaN ##NaN}");
+}
+
 const Path = struct { text: []const u8, index: bool };
 
 /// Every path of f that a program can spell: map keys that are plain atoms and

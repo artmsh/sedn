@@ -299,15 +299,17 @@ fn intText(text: []const u8) ?i128 {
         t = t[1..];
     }
     var base: u8 = 10;
+    var explicit = false;
     if (mem.findAny(u8, t, "rR")) |k| {
+        explicit = true;
         // 36rAN: N is a digit here, not the BigInt suffix.
         base = std.fmt.parseInt(u8, t[0..k], 10) catch return null;
         t = t[k + 1 ..];
     } else if (t.len > 1 and t[t.len - 1] == 'N') {
         t = t[0 .. t.len - 1];
     }
-    if (base != 10) {
-        // The radix is set.
+    if (explicit) {
+        // 10r010 is ten.
     } else if (t.len > 2 and t[0] == '0' and (t[1] == 'x' or t[1] == 'X')) {
         base = 16;
         t = t[2..];
@@ -486,6 +488,8 @@ pub const Engine = struct {
     pending: ?*std.ArrayList(Pending) = null,
     /// Under a lens delete: the sets written into, deduped after the removals.
     sets: ?*std.ArrayList(*Coll) = null,
+    /// Tells ##NaN occurrences apart: each equals nothing.
+    nans: u64 = 0,
     /// Under a lens delete: the maps whose keys it reached, checked after.
     maps: ?*std.ArrayList(*Coll) = null,
 
@@ -1125,7 +1129,10 @@ pub const Engine = struct {
             .integer => if (intValue(f)) |v| return std.fmt.allocPrint(self.a, "i\x00{d}", .{v}),
             .float => {
                 // ##NaN equals nothing, itself included.
-                if (mem.find(u8, t.text, "NaN") != null) return std.fmt.allocPrint(self.a, "nan\x00{d}", .{@intFromPtr(t.text.ptr)});
+                if (mem.find(u8, t.text, "NaN") != null) {
+                    self.nans += 1;
+                    return std.fmt.allocPrint(self.a, "nan\x00{d}", .{self.nans});
+                }
                 if (!suffixed(f)) if (std.fmt.parseFloat(f64, t.text)) |v| {
                     return std.fmt.allocPrint(self.a, "f\x00{d}", .{if (v == 0) 0 else v});
                 } else |_| {};
@@ -1196,10 +1203,12 @@ pub const Engine = struct {
     fn transform(self: *Engine, slot: *Form, path: []const Step, leaf: Leaf) Error!Outcome {
         if (path.len == 0) switch (leaf) {
             .set => |v| {
-                slot.* = v;
+                // Each focus its own copy: a later edit to one is not an edit to all.
+                slot.* = try self.clone(v);
                 return .replaced;
             },
             .call => |call_| {
+                if (call_.f == .identity) return .keep;
                 // What the function does (assoc, conj) creates what it needs.
                 const saved = self.create;
                 self.create = true;
@@ -1491,7 +1500,8 @@ pub const Engine = struct {
         }
     }
 
-    fn conj(self: *Engine, slot: *Form, x: Form) Error!void {
+    fn conj(self: *Engine, slot: *Form, x_: Form) Error!void {
+        const x = try self.clone(x_);
         if (isNil(slot.*)) slot.* = .{ .coll = try self.newColl(.vector) };
         switch (kindOf(slot.*)) {
             .atom, .top => return self.fail("cannot conj onto {s}", .{try self.textOf(slot.*)}),
