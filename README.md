@@ -44,7 +44,9 @@ works as written). In a vector or list it is an index, negative from the end. Tw
 several values at once: `*` is every value of a map or every element, and a map such as
 `{:id :lint}` is every element of a vector, list or set that is a map holding those entries.
 Metadata and tags are transparent, so a path walks through `^:private {...}` and
-`#profile {...}` as through the map itself, and `:db/host` finds `:host` inside `#:db{...}`.
+`#profile {...}` as through the map itself, and `:db/host` finds `:host` inside `#:db{...}`,
+as `db/host` finds the symbol key `host`. A write into the members of a set keeps one of members
+that end up equal.
 
 Functions: `assoc dissoc merge conj into inc dec + - * str not sort keys vals count first last identity`.
 `conj` appends to a vector, adds to a set, prepends to a list, and on nothing makes a vector.
@@ -200,9 +202,9 @@ clz-reader is pinned by URL and hash in `build.zig.zon`. Where `zig fetch` canno
 
 ## Limits
 
-- Forms are compared as written: `1` and `1.0` differ, and so do `10` and `0xA`, and a
+- A path compares forms as written: `1` and `1.0` differ, and so do `10` and `0xA`, and a
   string and the same string spelled with an escape. Map entries and set members compare in any
-  order.
+  order. Checks for duplicate keys and set members after a write compare as the reader does.
 - No op edits comments. Use a text edit for those; the hook lets it through.
 - `sort` moves forms through the existing layout, so a comment keeps its line, not its entry.
 - A value inserted from a program keeps the layout it had in the program; it is not reindented to
