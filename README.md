@@ -15,6 +15,7 @@ sedn -i '(update-in [:hooks] conj {:id :lint :event :PreToolUse})' agents.edn
 sedn -i '(dissoc-in [:hooks {:id :lint}])' agents.edn
 sedn -r '(get-in [:hooks {:event :PreToolUse} :command])' agents.edn
 sedn -i --arg cmd "$HOME/bin/x --flag" '(assoc-in [:hooks 0 :command] $cmd)' agents.edn
+sedn -i '(update (*> [:hooks] (only {:on false})) assoc :on true)' agents.edn
 ```
 
 ## Why
@@ -45,8 +46,8 @@ several values at once: `*` is every value of a map or every element, and a map 
 `{:id :lint}` is every element of a vector, list or set that is a map holding those entries.
 Metadata and tags are transparent, so a path walks through `^:private {...}` and
 `#profile {...}` as through the map itself, and `:db/host` finds `:host` inside `#:db{...}`,
-as `db/host` finds the symbol key `host`. A write into the members of a set keeps one of members
-that end up equal.
+as `db/host` finds the symbol key `host`. A write into the members of a set keeps one of the
+members that end up equal.
 
 Functions: `assoc dissoc merge conj into inc dec + - * str not sort keys vals count first last identity`.
 `conj` appends to a vector, adds to a set, prepends to a list, and on nothing makes a vector.
