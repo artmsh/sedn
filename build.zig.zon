@@ -5,7 +5,7 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .clz_reader = .{
-            .url = "git+https://fg.jo/art/clz-reader#feca01b65d14c97186185704aa02967b922b94aa",
+            .url = "git+https://github.com/artmsh/clz-reader#feca01b65d14c97186185704aa02967b922b94aa",
             .hash = "clz_reader-0.1.0-cFOSJdHwEQC5XSxjXLDnr1tTO-gUbyeoXlUpZ3mCGd5b",
         },
     },
