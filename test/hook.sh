@@ -117,7 +117,11 @@ call "a space splits a non-ASCII symbol" deny '[aé]\n' Edit '{"old_string":"aé
 call "a space splits a symbol with a colon" deny '[test:jvm 1]\n' Edit '{"old_string":"test:jvm","new_string":"test :jvm"}'
 call "a no-break space is not whitespace" deny '[é 1]\n' Edit '{"old_string":"é 1","new_string":"é 1"}'
 
-# --- a character literal ends at ; and ", though the lexer reads on
+# --- a character literal ends at ; " \ and ^, and a number at #, though the lexer reads on
+call "a blank for the comma that was a character" deny '[\\a\\, 1]\n' Edit '{"old_string":", 1","new_string":"  1"}'
+call "a blank before the bracket that was a character" deny '[\\a\\] 1]\n' Edit '{"old_string":"] 1","new_string":" ] 1"}'
+call "a blank after a character under metadata" deny '[\\a^ 1 2]\n' Edit '{"old_string":"^ 1","new_string":"^  1"}'
+call "a blank between a number with a hash and a bracket" deny '[1#{2} 3]\n' Edit '{"old_string":"#{","new_string":"# {"}'
 call "an entry moves into the comment after a character" deny '{:k \\a;d\n :b 1}\n' Edit '{"old_string":"d\n :b 1","new_string":"d :b 1\n"}'
 call "the same for a named character" deny '[\\space;d\n 1]\n' Edit '{"old_string":"d\n 1","new_string":"d 1\n"}'
 call "a blank in the string after a character" deny '[\\a"x y"]\n' Edit '{"old_string":"x y","new_string":"x  y"}'
