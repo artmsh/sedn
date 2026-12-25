@@ -116,8 +116,10 @@ fn die(comptime f: []const u8, args: anytype) noreturn {
     c.exit(2);
 }
 
+/// The name of errno, or its number: opening a socket gives one std.c has no name for.
 fn sysError() []const u8 {
-    return @tagName(c.errno(@as(c_int, -1)));
+    const e = c.errno(@as(c_int, -1));
+    return std.enums.tagName(c.E, e) orelse std.fmt.allocPrint(A, "errno {d}", .{@backingInt(e)}) catch "unknown error";
 }
 
 /// The largest input: macOS reads and writes no more than this in one call.

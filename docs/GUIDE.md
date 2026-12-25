@@ -172,8 +172,8 @@ and a closer that had its own line. An element put at the front of a list goes a
 stands there. The lines sedn adds end as those around them do, in CR LF or LF, and are indented by
 characters. Removing an entry removes its line, or its share of one, with whatever stands between
 its key and its value. Other comments stay, except one that ends the removed entry's own line. A
-replaced value takes the place of the old one and the text around it does
-not move. sedn never reindents or reflows anything it was not asked to change.
+replaced value takes the place of the old one and the text around it does not move. sedn never
+reindents or reflows anything it was not asked to change.
 
 ## Claude Code hook
 
