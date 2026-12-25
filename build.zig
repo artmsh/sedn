@@ -32,12 +32,38 @@ pub fn build(b: *std.Build) void {
     const unit = b.addTest(.{ .root_module = unit_mod });
     test_step.dependOn(&b.addRunArtifact(unit).step);
 
-    // End to end: the installed binary against scratch files.
-    for ([_][]const u8{ "test/e2e.sh", "test/hook.sh", "test/files.sh", "test/edn.sh", "test/large.sh", "test/docs.sh" }) |script| {
+    // End to end: every test/*.sh, with the built binary as its argument. The other files of test/ and
+    // the documents are what the scripts read.
+    const files = testFiles(b) catch |err| std.process.fatal("cannot list test/: {t}", .{err});
+    for (files) |script| {
+        if (!std.mem.endsWith(u8, script, ".sh")) continue;
         const e2e = b.addSystemCommand(&.{"bash"});
         e2e.addFileArg(b.path(script));
-        for ([_][]const u8{ "test/lib.bash", "test/edn-table.txt", "README.md", "docs/GUIDE.md" }) |read| e2e.addFileInput(b.path(read));
+        for (files) |read| {
+            if (!std.mem.endsWith(u8, read, ".sh")) e2e.addFileInput(b.path(read));
+        }
+        for ([_][]const u8{ "README.md", "docs/GUIDE.md" }) |read| e2e.addFileInput(b.path(read));
         e2e.addFileArg(exe.getEmittedBin());
         test_step.dependOn(&e2e.step);
     }
+}
+
+/// The files directly in test/, sorted. zig keeps the outcome of this file until a name in test/ changes.
+fn testFiles(b: *std.Build) ![]const []const u8 {
+    const io = b.graph.io;
+    b.dependOnDirectoryContents(b.path("test"));
+    var dir = try b.root.openDir(io, "test", .{ .iterate = true });
+    defer dir.close(io);
+    var files: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        try files.append(b.allocator, b.fmt("test/{s}", .{entry.name}));
+    }
+    std.mem.sort([]const u8, files.items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lessThan);
+    return files.items;
 }
