@@ -65,6 +65,8 @@ pub const Coll = struct {
     tail: []const u8 = "",
     /// Removed or replaced by the running op: its keys need no check.
     dead: bool = false,
+    /// Where it was read from, for the column it stands in.
+    src: ?Src = null,
 };
 
 /// Segments of one path, those of the lenses in it included, and levels of a
@@ -530,6 +532,23 @@ fn materializedFrom(x: Form, orig: Form) bool {
 
 const blank_chars = " \t\r\n,";
 
+/// Whether the first line of s ends in CR LF; null when s has no line end.
+fn crlfIn(s: []const u8) ?bool {
+    const k = mem.findScalar(u8, s, '\n') orelse return null;
+    return k > 0 and s[k - 1] == '\r';
+}
+
+/// Where a gap goes over to the lines after what stands beside the form before
+/// it: at the end of its last comment, else at its first line end.
+fn cutOf(gap: []const u8) usize {
+    var from: usize = 0;
+    while (mem.findScalarPos(u8, gap, from, ';')) |k| {
+        from = mem.findScalarPos(u8, gap, k, '\n') orelse return gap.len;
+    }
+    const k = mem.findScalarPos(u8, gap, from, '\n') orelse return gap.len;
+    return if (k > 0 and gap[k - 1] == '\r') k - 1 else k;
+}
+
 fn hasNl(s: []const u8) bool {
     return mem.findScalar(u8, s, '\n') != null;
 }
@@ -542,6 +561,10 @@ fn lastLine(s: []const u8) []const u8 {
 /// is a comment that would swallow whatever is written after the gap.
 fn openComment(gap: []const u8) bool {
     return mem.findScalar(u8, lastLine(gap), ';') != null;
+}
+
+fn isSpace(s: []const u8) bool {
+    return mem.findNone(u8, s, " \t\r\n") == null;
 }
 
 fn isBlank(s: []const u8) bool {
@@ -569,6 +592,8 @@ pub const Engine = struct {
     writes: u64 = 0,
     /// The keys of the collection a merge, conj or into adds to.
     index: ?*KeyIndex = null,
+    /// The document, as against the program and what its names are bound to.
+    input: ?*const Doc = null,
 
     fn fail(self: *Engine, comptime f: []const u8, args: anytype) Error {
         self.msg = try std.fmt.allocPrint(self.a, f, args);
@@ -708,6 +733,7 @@ pub const Engine = struct {
             .close = d.text(close),
             .ns = sh.ns,
             .tags = try self.tagsOf(slot.*),
+            .src = s,
         };
         const prev = try self.fill(c, d, sh.at + 1, close, d.ends[sh.at]);
         c.tail = d.src[prev..d.starts[close]];
@@ -1039,35 +1065,51 @@ pub const Engine = struct {
     }
 
     /// The whitespace that puts a new line's entry under the existing ones.
-    fn indentOf(self: *Engine, c: *const Coll, vi: []const u32) Error![]const u8 {
+    fn indentOf(self: *Engine, c: *const Coll) Error![]const u8 {
+        const items = c.items.items;
         const stride: usize = if (c.kind == .map) 2 else 1;
-        var k = vi.len;
-        while (k >= stride) : (k -= stride) {
-            const g = c.items.items[vi[k - stride]].gap;
-            if (hasNl(g)) return lastLine(g);
+        var n: usize = 0;
+        var i = items.len;
+        while (i > 0) {
+            i -= 1;
+            if (items[i].discard) continue;
+            n += 1;
+            if (n % stride == 0 and hasNl(items[i].gap)) return lastLine(items[i].gap);
         }
         // Every entry sits on the opener's line: the column of the first one.
-        switch (c.items.items[vi[0]].form) {
-            .src => |s| {
-                const st = s.doc.starts[s.tok];
-                // That line up to the entry, its text blanked: tabs stay tabs.
-                const indent = try self.a.dupe(u8, lastLine(s.doc.src[0..st]));
-                for (indent) |*ch| {
-                    if (ch.* != '\t') ch.* = ' ';
-                }
-                return indent;
-            },
-            else => return " ",
+        var out: std.ArrayList(u8) = .empty;
+        if (c.src) |s| if (s.doc == self.input) try self.blanked(&out, lastLine(s.doc.src[0..s.doc.starts[s.tok]]));
+        const before = try self.cat(&.{ c.head, items[0].gap });
+        if (hasNl(before)) out.clearRetainingCapacity();
+        try self.blanked(&out, lastLine(before));
+        return out.items;
+    }
+
+    /// Adds a space for each character of text; tabs stay tabs.
+    fn blanked(self: *Engine, out: *std.ArrayList(u8), text: []const u8) Error!void {
+        for (text) |ch| if (ch & 0xC0 != 0x80) try out.append(self.a, if (ch == '\t') '\t' else ' ');
+    }
+
+    /// The line end to write in c: that of the lines around, else the document's first.
+    fn lineEnd(self: *Engine, c: *const Coll) []const u8 {
+        const items = c.items.items;
+        if (crlfIn(c.tail)) |crlf| return if (crlf) "\r\n" else "\n";
+        for (0..@min(items.len, 4)) |k| {
+            if (crlfIn(items[items.len - 1 - k].gap)) |crlf| return if (crlf) "\r\n" else "\n";
         }
+        const d = self.input orelse return "\n";
+        return if (crlfIn(d.src) orelse false) "\r\n" else "\n";
     }
 
     /// Whether the first entry of c runs over more than one line.
-    fn spansLines(self: *Engine, c: *const Coll, vi: []const u32) Error!bool {
-        const stride: usize = if (c.kind == .map) 2 else 1;
-        for (vi[0..stride], 0..) |idx, k| {
-            const item = c.items.items[idx];
-            if (k > 0 and hasNl(item.gap)) return true;
-            if (hasNl(try self.textOf(item.form))) return true;
+    fn spansLines(self: *Engine, c: *const Coll) Error!bool {
+        var left: usize = if (c.kind == .map) 2 else 1;
+        for (c.items.items) |it| {
+            if (it.discard) continue;
+            if (left < 2 and c.kind == .map and hasNl(it.gap)) return true;
+            if (hasNl(try self.textOf(it.form))) return true;
+            left -= 1;
+            if (left == 0) break;
         }
         return false;
     }
@@ -1075,39 +1117,51 @@ pub const Engine = struct {
     /// Adds one entry at the end of c (a key and a value, or an element), laid
     /// out as the entries already there are: on a line of its own under them
     /// when they are, after a separator like theirs when they share a line.
+    /// Commas and a comment after the last entry stay with it; blank lines and
+    /// the closer's own line stay after the new one. O(1) but for the indent.
     fn appendEntry(self: *Engine, c: *Coll, forms: []const Form) Error!void {
-        const vi = try self.vals(c);
+        const items = c.items.items;
         const stride: usize = if (c.kind == .map) 2 else 1;
+        // The start of the last entry, and whether there is another.
+        var last: ?usize = null;
+        var n: usize = 0;
+        var i = items.len;
+        while (i > 0 and n <= stride) {
+            i -= 1;
+            if (items[i].discard) continue;
+            n += 1;
+            if (n == stride) last = i;
+        }
+        const cut = cutOf(c.tail);
+        const before = c.tail[0..cut];
+        const after = c.tail[cut..];
+        const comment = mem.findScalar(u8, before, ';') != null;
+        const nl = self.lineEnd(c);
         var gap: []const u8 = undefined;
-        if (vi.len < stride) {
-            if (isBlank(c.tail)) {
-                gap = if (c.items.items.len > 0) " " else "";
-                c.tail = "";
-            } else {
-                // Comments only: the entry goes after them.
-                gap = c.tail;
-                c.tail = "";
-            }
-        } else {
-            const last_gap = c.items.items[vi[vi.len - stride]].gap;
+        if (last) |at| {
+            const last_gap = items[at].gap;
             // A lone entry has no gap to copy: it is on lines of its own when the
             // closer is, or when the entry itself runs over several lines.
-            const multiline = hasNl(last_gap) or (vi.len == stride and (hasNl(c.tail) or try self.spansLines(c, vi)));
-            const indent = try self.indentOf(c, vi);
-            var sep: []const u8 = " ";
-            if (multiline) {
-                sep = try self.cat(&.{ "\n", indent });
-            } else if (vi.len > stride and last_gap.len > 0 and isBlank(last_gap)) {
-                sep = last_gap;
+            const multiline = hasNl(last_gap) or (n == stride and (hasNl(c.tail) or try self.spansLines(c)));
+            if (multiline or comment) {
+                const kept = if (after.len > 0 and (comment or !isSpace(before))) before else "";
+                gap = try self.cat(&.{ kept, nl, try self.indentOf(c) });
+            } else {
+                gap = if (n > stride and last_gap.len > 0 and isBlank(last_gap)) last_gap else " ";
+                if (after.len > 0 and !isSpace(before) and isSpace(gap)) gap = try self.cat(&.{ ",", gap });
             }
-            gap = sep;
-            if (mem.findScalarLast(u8, c.tail, '\n')) |k| {
-                // A comment after the last entry stays with it, and the closer
-                // keeps the line it had.
-                const body = c.tail[0..k];
-                if (!isBlank(body)) gap = try self.cat(&.{ body, if (multiline) sep else try self.cat(&.{ "\n", indent }) });
-                c.tail = c.tail[k..];
-            }
+            if (after.len > 0) c.tail = after;
+        } else {
+            // Comments and #_ forms only: after them, in their column.
+            const beside: []const u8 = if (items.len > 0) items[items.len - 1].gap else "";
+            if (comment) {
+                const own = if (mem.findScalarLast(u8, before, '\n')) |k| before[k + 1 ..] else "";
+                const indent = if (own.len > 0) own[0..mem.findNone(u8, own, " \t").?] else lastLine(after);
+                gap = try self.cat(&.{ before, nl, indent });
+            } else if (hasNl(beside)) {
+                gap = try self.cat(&.{ nl, lastLine(beside) });
+            } else gap = if (items.len > 0) " " else "";
+            c.tail = after;
         }
         try c.items.append(self.a, .{ .gap = gap, .form = forms[0] });
         for (forms[1..]) |f| try c.items.append(self.a, .{ .gap = " ", .form = f });
@@ -1125,8 +1179,8 @@ pub const Engine = struct {
         }
         const items = c.items.items;
         const second: []const u8 = if (vi.len > 1) items[vi[1]].gap else "";
-        const multiline = if (vi.len > 1) hasNl(second) else hasNl(items[0].gap) or hasNl(c.tail) or try self.spansLines(c, vi);
-        const sep = if (multiline) try self.cat(&.{ "\n", try self.indentOf(c, vi) }) else if (second.len > 0 and isBlank(second)) second else " ";
+        const multiline = if (vi.len > 1) hasNl(second) else hasNl(items[0].gap) or hasNl(c.tail) or try self.spansLines(c);
+        const sep = if (multiline) try self.cat(&.{ self.lineEnd(c), try self.indentOf(c) }) else if (second.len > 0 and isBlank(second)) second else " ";
         for (new[1..]) |*it| it.gap = sep;
         new[0].gap = items[0].gap;
         items[0].gap = sep;
@@ -1180,7 +1234,7 @@ pub const Engine = struct {
         var ga = if (next) |n| items[n].gap else c.tail;
         const own_line = hasNl(gb) or a == 0;
         if (own_line) {
-            const line = ga[0 .. mem.findScalar(u8, ga, '\n') orelse ga.len];
+            const line = mem.trimEnd(u8, ga[0 .. mem.findScalar(u8, ga, '\n') orelse ga.len], "\r");
             if (mem.findScalar(u8, line, ';') != null) ga = ga[line.len..];
         }
         var joined: []const u8 = undefined;
@@ -1203,7 +1257,7 @@ pub const Engine = struct {
             } else {
                 // The closer shared the line and moves up to what is left.
                 const kept = mem.trimEnd(u8, gb, blank_chars);
-                joined = if (kept.len == 0) ga else try self.cat(&.{ kept, "\n", ga });
+                joined = if (kept.len == 0) ga else try self.cat(&.{ kept, self.lineEnd(c), ga });
             }
         }
         if (next) |n| {
@@ -1687,7 +1741,8 @@ pub const Engine = struct {
                     return .keep;
                 }
                 if (leaf == .delete or !self.create) return .keep;
-                const count = (try self.vals(c)).len;
+                var count: usize = 0;
+                for (c.items.items) |it| count += @intFromBool(!it.discard);
                 if (n != count) return self.fail("index {d} is out of range for a {t} of {d}", .{ n, c.kind, count });
                 var v: Form = .none;
                 _ = try self.transform(&v, rest, leaf);
@@ -1897,9 +1952,19 @@ pub const Engine = struct {
         return mem.lessThan(u8, x.text, y.text);
     }
 
+    /// What a form sorts by when it is no integer: a string by its characters.
+    fn sortText(self: *Engine, f: Form) Error![]const u8 {
+        const body = stringBody(f) orelse return self.textOf(f);
+        const plain = reader.parser.Parser.unescape(self.a, body) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadEscape => return self.textOf(f),
+        };
+        return self.cat(&.{ "\"", plain });
+    }
+
     /// Sorts the elements of a vector, list or set, or the entries of a map by
-    /// key: integers by value and before everything else, the rest by their
-    /// text. The layout stays where it was and the forms move through it, so a
+    /// key: integers by value and before everything else, strings by their
+    /// characters, the rest by their text. The layout stays where it was and the forms move through it, so a
     /// comment keeps its line, not its entry.
     fn sort(self: *Engine, slot: *Form) Error!void {
         if (isNil(slot.*)) return;
@@ -1911,7 +1976,7 @@ pub const Engine = struct {
         const keys = try self.a.alloc(SortKey, vi.len / stride);
         for (keys, 0..) |*k, i| {
             const f = c.items.items[vi[i * stride]].form;
-            k.* = .{ .int = intOf(f), .text = try self.textOf(f), .forms = .{ f, c.items.items[vi[i * stride + stride - 1]].form } };
+            k.* = .{ .int = intOf(f), .text = try self.sortText(f), .forms = .{ f, c.items.items[vi[i * stride + stride - 1]].form } };
         }
         mem.sort(SortKey, keys, {}, sortLess);
         for (keys, 0..) |k, i| {
@@ -1926,8 +1991,10 @@ pub const Engine = struct {
         switch (f) {
             .identity => {},
             .assoc => {
-                var i: usize = 0;
-                while (i < args.len) : (i += 2) try self.one(slot, args[i], .{ .set = args[i + 1] });
+                const entries = try self.a.alloc([2]Form, args.len / 2);
+                for (entries, 0..) |*e, i| e.* = .{ args[2 * i], args[2 * i + 1] };
+                if (kindOf(slot.*) == .map) return self.putAll(slot, entries);
+                for (entries) |e| try self.one(slot, e[0], .{ .set = e[1] });
             },
             .dissoc => for (args) |k| try self.one(slot, k, .delete),
             .conj => try self.conj(slot, args),
@@ -1949,13 +2016,15 @@ pub const Engine = struct {
             },
             .merge => {
                 var entries: std.ArrayList([2]Form) = .empty;
+                var any = false;
                 for (args) |m| {
                     if (isNil(m)) continue;
+                    any = true;
                     if (kindOf(m) != .map) return self.fail("merge takes maps, not {s}", .{try self.show(m)});
                     if (!isNil(slot.*) and kindOf(slot.*) != .map) return self.fail("cannot merge into {s}", .{try self.show(slot.*)});
                     try self.entriesOf(m, &entries);
                 }
-                if (entries.items.len == 0) return;
+                if (!any) return;
                 if (isNil(slot.*)) slot.* = .{ .coll = try self.newColl(.map) };
                 try self.putAll(slot, entries.items);
             },
@@ -2451,6 +2520,7 @@ pub const Engine = struct {
     pub fn process(self: *Engine, prog: Program, src: []const u8, out: *Out, raw: bool) Error!usize {
         const d = try self.a.create(Doc);
         d.* = try Doc.init(self.a, src);
+        self.input = d;
         const t = try self.top(d);
         const vi = try self.vals(t);
         var outs: std.ArrayList(Form) = .empty;
@@ -2480,10 +2550,10 @@ pub const Engine = struct {
             _ = try self.run(prog, .none, &outs);
             if (outs.items.len > 0 and outs.items[0] != .none) {
                 try t.items.append(self.a, .{
-                    .gap = if (openComment(t.tail)) try self.cat(&.{ t.tail, "\n" }) else t.tail,
+                    .gap = if (openComment(t.tail)) try self.cat(&.{ t.tail, self.lineEnd(t) }) else t.tail,
                     .form = outs.items[0],
                 });
-                t.tail = "\n";
+                t.tail = self.lineEnd(t);
             }
         } else {
             var gone: Gone = .empty;

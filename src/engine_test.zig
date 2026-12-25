@@ -1038,6 +1038,36 @@ test "a message quotes one line of the document, 60 characters at most" {
     }
 }
 
+test "conj takes for the same member what the reader takes for a duplicate" {
+    const pool = [_][]const u8{
+        "1",    "+1",                  "-1",                   "1N",                 "0x1",                  "01",       "2r1",       "2/2",     "1.0",       "1.00",  "1e0",    "10e-1",  "1M",     "1.0M",
+        "0",    "-0",                  "0.0",                  "-0.0",               "0N",                   "1/2",      "2/4",       "-1/2",    "-2/4",      "##Inf", "1e999",  "##-Inf", "-1e999", "36rZZ",
+        "1295", "9223372036854775808", "9223372036854775808N", "0x8000000000000000", "+9223372036854775808", "\"a\"",    "\"\\141\"", "\"\\t\"", "\"\t\"",    "\\a",   "\\o141", "\\tab",  "nil",    "true",
+        ":a",   "a",                   "[1]",                  "(1)",                "[+1]",                 "#{1}",     "#{0x1}",    "{1 2}",   "{+1 2}",    "#a 1",  "#b 1",   "#a 0x1", "[]",     "()",
+        "{}",   "#{}",                 ":a/b",                 "a/b",                "#:a{:b 1}",            "{:a/b 1}", "^:m a",     "'a",      "(quote a)",
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bad: usize = 0;
+    var dups: usize = 0;
+    for (pool) |x| for (pool) |y| {
+        _ = arena.reset(.retain_capacity);
+        const pair = try std.fmt.allocPrint(a, "#{{{s} {s}}}", .{ x, y });
+        const why = doc_mod.describe(a, pair, false) orelse continue;
+        if (std.mem.find(u8, why, "Duplicate") == null) continue;
+        dups += 1;
+        const set = try std.fmt.allocPrint(a, "#{{{s}}}", .{x});
+        var e: Engine = .{ .a = a };
+        const got = e.runText(try std.fmt.allocPrint(a, "(conj {s})", .{y}), set) catch |err| if (err == error.Fail) e.msg else return err;
+        if (std.mem.eql(u8, got, set)) continue;
+        bad += 1;
+        std.debug.print("conj {s} on {s}: {s}\n", .{ y, set, got });
+    };
+    try testing.expect(dups > pool.len);
+    try testing.expectEqual(0, bad);
+}
+
 const Path = struct { text: []const u8, index: bool };
 
 /// Every path of f that a program can spell: map keys that are plain atoms and
