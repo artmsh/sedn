@@ -45,6 +45,39 @@ fn fails(program: []const u8, input: []const u8, part: []const u8) !void {
     }
 }
 
+const Case = struct {
+    p: []const u8,
+    i: []const u8,
+    /// The result; null for a program that must fail.
+    w: ?[]const u8 = null,
+    /// $NAME and the form it is bound to.
+    binds: []const [2][]const u8 = &.{},
+    /// The input repeats a key or a member, and so does the result.
+    dup: bool = false,
+};
+
+/// Runs every case and reports all that differ, not the first alone.
+fn table(cases: []const Case) !void {
+    var bad: usize = 0;
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var e: Engine = .{ .a = a };
+        var binds: std.ArrayList(engine.Bind) = .empty;
+        for (c.binds) |b| try binds.append(a, .{ .name = b[0], .form = try e.atom(b[1]) });
+        e.binds = binds.items;
+        const got: ?[]const u8 = e.runText(c.p, c.i) catch |err| if (err == error.Fail) null else return err;
+        const why = if (c.dup or got == null) null else doc_mod.describe(a, got.?, false);
+        const same = if (c.w) |w| got != null and std.mem.eql(u8, w, got.?) else got == null;
+        if (same and why == null) continue;
+        bad += 1;
+        std.debug.print("{s}\n  on   {s}\n  want {s}\n  got  {s}\n", .{ c.p, c.i, c.w orelse "a failure", got orelse e.msg });
+        if (why) |w| std.debug.print("  which does not parse: {s}\n", .{w});
+    }
+    if (bad > 0) return error.CasesDiffer;
+}
+
 test "assoc-in replaces a value and leaves the rest byte for byte" {
     try t("(assoc-in [:a] 9)", "{:a 1 :b 2}", "{:a 9 :b 2}");
     try t("(assoc-in [:b :c] [1 2])",
@@ -533,6 +566,87 @@ test "lenses: review round 4" {
     try t("(update each identity)", "[{}{}]", "[{}{}]");
     try t("(update each identity)", "#{8 10r010}", "#{8 10r010}");
     try t("(update each (put ##NaN))", "#{1 2}", "#{##NaN ##NaN}");
+}
+
+test "arithmetic refuses the numbers it cannot do exactly" {
+    try table(&.{
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 0x10}" },
+        .{ .p = "(update-in [:n] + 0x10)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 017}" },
+        .{ .p = "(update-in [:n] + 017)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 08}" },
+        .{ .p = "(update-in [:n] + 08)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 010}" },
+        .{ .p = "(update-in [:n] + 010)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 2r101}" },
+        .{ .p = "(update-in [:n] + 2r101)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 9223372036854775808}" },
+        .{ .p = "(update-in [:n] + 9223372036854775808)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n -9223372036854775809}" },
+        .{ .p = "(update-in [:n] + -9223372036854775809)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 1/2}" },
+        .{ .p = "(update-in [:n] + 1/2)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 1N}" },
+        .{ .p = "(update-in [:n] + 1N)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 1.5M}" },
+        .{ .p = "(update-in [:n] + 1.5M)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n ##Inf}" },
+        .{ .p = "(update-in [:n] + ##Inf)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n ##-Inf}" },
+        .{ .p = "(update-in [:n] + ##-Inf)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n ##NaN}" },
+        .{ .p = "(update-in [:n] + ##NaN)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] * 10)", .i = "{:n 1e308}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 1e400}" },
+        .{ .p = "(+ 1e400)", .i = "1" },
+        .{ .p = "(+ 1 0x10)", .i = "1" },
+        .{ .p = "(- 1/2)", .i = "1.5" },
+        .{ .p = "(inc)", .i = "9007199254740993", .w = "9007199254740994" },
+        .{ .p = "(+ 1 0.5)", .i = "9007199254740993", .w = "9007199254740994.0" },
+        .{ .p = "(+ 1 0.5)", .i = "9223372036854775807" },
+        .{ .p = "(inc)", .i = "08.5", .w = "9.5" },
+    });
+}
+
+test "a function takes * and {:k v} as plain keys" {
+    try table(&.{
+        .{ .p = "(merge {* 5})", .i = "{:a 1 :b 2}", .w = "{:a 1 :b 2 * 5}" },
+        .{ .p = "(conj [* 5])", .i = "{:a 1 :b 2}", .w = "{:a 1 :b 2 * 5}" },
+        .{ .p = "(into {* 5})", .i = "{:a 1 :b 2}", .w = "{:a 1 :b 2 * 5}" },
+        .{ .p = "(update-in [:m] merge {* 5})", .i = "{}", .w = "{:m {* 5}}" },
+        .{ .p = "(assoc * 5)", .i = "{:a 1 * 2}", .w = "{:a 1 * 5}" },
+        .{ .p = "(dissoc *)", .i = "{:a 1 * 2}", .w = "{:a 1}" },
+        .{ .p = "(assoc {:id 1} 0)", .i = "[{:id 1}]" },
+        .{ .p = "(update-in [:m] assoc * 1)", .i = "{:m {:a 0}}", .w = "{:m {:a 0 * 1}}" },
+        .{ .p = "(update each (assoc {:id 1} 2))", .i = "[{{:id 1} 1}]", .w = "[{{:id 1} 2}]" },
+        .{ .p = "(dissoc {:id 1})", .i = "#{{:id 1 :n 2} {:id 1}}", .w = "#{{:id 1 :n 2}}" },
+        .{ .p = "(dissoc {:id 1})", .i = "[{:id 1}]" },
+        .{ .p = "(assoc-in [*] 1)", .i = "{* 0 :a 0}", .w = "{* 1 :a 1}" },
+    });
+}
+
+test "entries of a #:ns map keep their full keys when they are merged" {
+    try table(&.{
+        .{ .p = "(merge #:db{:host 1})", .i = "{:a 1}", .w = "{:a 1 :db/host 1}" },
+        .{ .p = "(conj #:db{:host 1})", .i = "{:a 1}", .w = "{:a 1 :db/host 1}" },
+        .{ .p = "(into #:db{:host 1})", .i = "{:a 1}", .w = "{:a 1 :db/host 1}" },
+        .{ .p = "(merge #:db{:host 9})", .i = "{:db/host 1 :host 2}", .w = "{:db/host 9 :host 2}" },
+        .{ .p = "(merge #:db{:host 9 :_/x 2})", .i = "#:db{:host 1}", .w = "#:db{:host 9 :_/x 2}" },
+        .{ .p = "(merge #:web{:port 1})", .i = "#:db{:host 1}", .w = "#:db{:host 1 :web/port 1}" },
+        .{ .p = "(merge #:db{s 1 :_/x 2 \"k\" 3 :o/y 4})", .i = "{}", .w = "{db/s 1 :x 2 \"k\" 3 :o/y 4}" },
+        .{ .p = "(update-in [:a] merge #:db{:host 1})", .i = "{}", .w = "{:a {:db/host 1}}" },
+    });
+}
+
+test "a value put after its neighbour with no space between keeps apart when edited again" {
+    try table(&.{
+        .{ .p = "(update (conditionally vector?) (put #tag [])) (update (conditionally vector?) conj 1)", .i = "a[]", .w = "a #tag [1]" },
+        .{ .p = "(update (conditionally vector?) (put #tag [])) (update (conditionally vector?) (put #tag [1])) (update (conditionally vector?) conj 2)", .i = "a[]", .w = "a #tag [1 2]" },
+        .{ .p = "(assoc-in [1] #tag []) (update-in [1] conj 1)", .i = "[a[]]", .w = "[a #tag [1]]" },
+        .{ .p = "(update-in [0] conj 3)", .i = "[[1][2]]", .w = "[[1 3][2]]" },
+        .{ .p = "(conj 3)", .i = "[1][2]", .w = "[1 3][2 3]" },
+        .{ .p = "(update-in [:a] assoc :x 1)", .i = "{:a{}:b{}}", .w = "{:a{:x 1}:b{}}" },
+    });
 }
 
 const Path = struct { text: []const u8, index: bool };
