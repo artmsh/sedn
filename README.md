@@ -183,3 +183,40 @@ exactly the tokens the op is about) and `test/e2e.sh` against the built binary.
 [clz-reader](https://github.com/artmsh/clz-reader) is pinned by URL and hash in `build.zig.zon`;
 sedn uses its token tape and bracket-pair table and builds no syntax tree
 ([how it works](docs/GUIDE.md#how-it-works)).
+
+### Merge gate
+
+`main` moves only to a commit that passes [`tools/gate.sh`](tools/gate.sh), which finds its checks by
+pattern: `zig fmt` on every Zig file, shellcheck (severity warning) on every shell script, every step
+`zig build -l` lists, the release build that `hooks/install.conf` installs with every `test/*.sh` run
+against it, and the test of the gate itself. A step or script that reports no tests fails, and so does a
+`test` block that no test binary contains. A step that is not a check says "not in the gate" in its
+description.
+
+```sh
+tools/gate.sh                    # check the working tree
+hooks/gate-main                  # check the commit HEAD and record the pass
+tools/install-gate.sh --check    # is the gate in force in this clone, and what would installing change
+tools/install-gate.sh            # put it in force
+```
+
+The gate is the `prepared` state of git's `reference-transaction` hook, so it sees commits, merges,
+fast-forwards, rebases, resets, pulls, pushes into the repository and `update-ref`, and `--no-verify` does
+not skip it. It tests a clean copy of the commit with an empty `HOME` and no network, using `main`'s
+`tools/gate.sh` and then the commit's own if that differs. A pass is recorded in `.git/gate` by the hash of
+the files, of the gate script and of the tool versions, so merging a branch that `hooks/gate-main` passed
+takes no time. An untested commit is tested during the merge, for at most 60 s because git holds the lock
+on `main` meanwhile; when the last full run took longer, the hook only looks for a recorded pass and prints
+the command to run. Moving `main` back to an ancestor is not tested. Deleting `main` or renaming a branch
+onto it is refused. After a refusal the message names the failed check, the log and the command that puts
+the checkout back.
+
+Hooks are local configuration, so each clone needs `tools/install-gate.sh` once. It sets `core.hooksPath`
+to the absolute path of `.git/hooks` and puts a stub there that runs the `hooks/` of `main`, whichever
+branch a worktree has checked out. When a move is done, the same hook builds and installs the release
+binary ([`hooks/install-release`](hooks/install-release)). Do not run release-install-hook's
+`ensure --apply` in this repository: it replaces the hook with its template and resets `core.hooksPath`,
+which removes the gate (dk 2140). `tools/install-gate.sh --check` fails when that has happened.
+
+A local hook guards against mistakes and not against intent: `git -c core.hooksPath=/dev/null …` goes past
+it, as does `git branch -C BRANCH main`, for which git runs no hook.
