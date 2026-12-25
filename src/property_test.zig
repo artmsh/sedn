@@ -116,7 +116,7 @@ test "property: an entry added or renamed is found by its key, in a #:ns map too
             const d = try g.lay(roots, .{});
             const m = d.root();
             const k = try g.val(.{ .key = true, .depth = 1 });
-            if (try g.has(m, k)) return error.Discard;
+            if ((try gen.meaning(g.a, d.src)).?.twice != null or try g.has(m, k)) return error.Discard;
             const key = try g.textOf(k, .{ .gaps = false });
             try g.note("key", key);
             const added = try g.fmt("(assoc-in [{s}] :z/new)", .{key});
@@ -290,7 +290,12 @@ test "property: two ops are the second on the output of the first" {
             const d = try g.doc(.{ .coll = true }, 1);
             var first = try g.op(d.root());
             var second = try g.op(d.root());
-            if (g.once(3)) {
+            if (g.once(6)) {
+                // A value the first op wrote into, twice: a write to one is none to the other.
+                const p = try g.place(d.root(), .{ .inside = true, .coll = true });
+                first = try g.fmt("(update-in [{s}] {s}\n) (view (+> it it))", .{ p.path, try g.call(p.node) });
+                second = try g.fmt("(update [{s}] {s}\n)", .{ p.path, try g.call(p.node) });
+            } else if (g.once(3)) {
                 // The second op on what a view gives, some of it twice.
                 const l = try g.lens(d.root(), 1);
                 const m = try g.lens(l.focus, 1);
@@ -441,7 +446,7 @@ test "property: many entries at once are the same entries one at a time" {
 test "property: sort keeps the elements, puts them in the order documented and is done after once" {
     try gen.check(@src(), struct {
         fn law(g: *Gen) anyerror!void {
-            const d = try g.doc(.{ .coll = true }, 1);
+            const d = try g.doc(if (g.once(2)) .{ .coll = true, .wide = true, .depth = g.below(2) } else .{ .coll = true }, 1);
             const p = try g.place(d.root(), .{ .coll = true });
             const program = try g.fmt("(update-in [{s}] sort)", .{p.path});
             try g.note("program", program);
@@ -582,7 +587,7 @@ test "property: text the hook cannot lex is the same only when each byte outside
         fn law(g: *Gen) anyerror!void {
             const d = try g.doc(.{ .coll = true, .depth = 2 }, 1);
             const x = try damaged(g, d.src);
-            const y = try damaged(g, x);
+            const y = if (g.once(3)) try damaged(g, x) else try spaced(g, x);
             try g.note("one", x);
             try g.note("other", y);
             if (!sedn.doc.sameTokens(g.a, x, x)) return g.no("not the same as itself", .{});
@@ -594,8 +599,33 @@ test "property: text the hook cannot lex is the same only when each byte outside
                 const a = sedn.doc.describe(g.a, x, strict) == null;
                 if (a != (sedn.doc.describe(g.a, y, strict) == null)) return g.no("the same, and only one of them parses", .{});
             }
-            const m = (try gen.meaning(g.a, x)) orelse return;
-            try g.eq("meaning", m.text, (try gen.meaning(g.a, y)).?.text);
+            // And so they are once the bytes that are no token are out.
+            const m = try gen.meaning(g.a, try repaired(g, x));
+            const n = try gen.meaning(g.a, try repaired(g, y));
+            if ((m == null) != (n == null)) return g.no("the same, and only one of them can be repaired", .{});
+            if (m != null) try g.eq("meaning", m.?.text, n.?.text);
+        }
+
+        /// text with the layout before one of its tokens changed.
+        fn spaced(g: *Gen, text: []const u8) ![]const u8 {
+            const tape = try gen.Tape.build(g.a, text);
+            // The bytes that are no token are where it matters.
+            const err = mem.findScalar(sedn.doc.Tag, tape.tags, .err);
+            const i = if (err != null and g.once(2)) @min(err.? + g.below(2), tape.tags.len - 1) else g.below(tape.tags.len);
+            const from = if (i == 0) 0 else tape.ends[i - 1];
+            return mem.concat(g.a, u8, &.{ text[0..from], g.pick([]const u8, &.{ "", " ", "\n", " ;c\n", "," }), text[tape.starts[i]..] });
+        }
+
+        fn repaired(g: *Gen, text: []const u8) ![]const u8 {
+            const tape = try gen.Tape.build(g.a, text);
+            var out: std.ArrayList(u8) = .empty;
+            var from: usize = 0;
+            for (tape.tags, tape.starts, tape.ends) |tag, s, e| if (tag == .err) {
+                try out.appendSlice(g.a, text[from..s]);
+                from = e;
+            };
+            try out.appendSlice(g.a, text[from..]);
+            return out.items;
         }
     }.law, 200);
 }
@@ -707,8 +737,10 @@ test "property: the text an Edit leaves keeps all that old_string did not match"
 /// Bytes: text, damaged text, or none of it text.
 fn bytes(g: *Gen, most: usize) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    // Half of them on one line.
+    const last: usize = if (g.once(2)) 14 else 11;
     for (0..g.below(most)) |_| {
-        if (g.once(6)) try out.append(g.a, @intCast(g.below(256))) else try out.appendSlice(g.a, g.pick([]const u8, &.{ "a", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x98\x80", " ", "\"", "\\", "\n", "\t", "\r", "\xf0\x9f", "\xed\xa0\x80", "\xff", "[" }));
+        if (g.once(6)) try out.append(g.a, @intCast(g.below(256))) else try out.appendSlice(g.a, ([_][]const u8{ "a", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x98\x80", " ", "\"", "\\", "\t", "\xf0\x9f", "\xed\xa0\x80", "[", "\xff", "\n", "\r" })[g.below(last)]);
     }
     return out.items;
 }

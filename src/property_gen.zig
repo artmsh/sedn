@@ -150,6 +150,8 @@ pub const Gen = struct {
         depth: usize = 3,
         /// Not an atom.
         coll: bool = false,
+        /// More elements, atoms mostly.
+        wide: bool = false,
     };
 
     fn atom(g: *Gen, want: Want) []const u8 {
@@ -176,7 +178,7 @@ pub const Gen = struct {
             v.ns = "db";
             v.tag = "#:db";
         }
-        const n = g.below(5);
+        const n = g.below(if (want.wide) 14 else 5);
         const inner: Want = .{ .key = want.key, .depth = want.depth -| 1 };
         const member: Want = .{ .key = true, .depth = want.depth -| 1 };
         var kids: std.ArrayList(Val) = .empty;
