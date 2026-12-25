@@ -1155,6 +1155,27 @@ test "an added entry leaves the text before a comma that ends the last one" {
     });
 }
 
+test "a character written before a comment keeps a blank between them" {
+    // The lexer runs a character on over a ; and an op refuses what holds such text.
+    try table(&.{
+        .{ .p = "(assoc-in [:a] \\a)", .i = "{:a 1;c\n}", .w = "{:a \\a ;c\n}" },
+        .{ .p = "(assoc-in [:a] \\a) (assoc-in [:b] 1)", .i = "{:a 1;c\n}", .w = "{:a \\a ;c\n :b 1\n}" },
+        .{ .p = "(assoc-in [0] #t \\a)", .i = "[1;c\n 2]", .w = "[#t \\a ;c\n 2]" },
+        .{ .p = "(assoc-in [] \\newline)", .i = "1;c\n", .w = "\\newline ;c\n" },
+        .{ .p = "(assoc-in [0] [\\a])", .i = "[1;c\n]", .w = "[[\\a];c\n]" },
+        .{ .p = "(sort)", .i = "{:d 1;\n:a \\b}", .w = "{:a \\b ;\n:d 1}" },
+    });
+}
+
+test "a character outside ASCII is the character" {
+    // clz-reader has no value for it, so --check refuses it; an op does not.
+    try table(&.{
+        .{ .p = "(update-in [0] str \"x\")", .i = "[\\\xc3\xa9]", .w = "[\"\xc3\xa9x\"]", .unread = true },
+        .{ .p = "(update-in [] str)", .i = "\\\xf0\x9f\x98\x80", .w = "\"\xf0\x9f\x98\x80\"", .unread = true },
+        .{ .p = "(assoc-in [\\" ++ "u00e9] 2)", .i = "{\\\xc3\xa9 1}", .w = "{\\\xc3\xa9 2}", .unread = true },
+    });
+}
+
 test "a refusal of atoms that touch names them" {
     try fails("(dissoc-in [1])", "[1 :http://x.y/z 2]", ":http://x.y/z");
     try fails("(conj 1)", "[\\a;why\n]", "\\a;why");

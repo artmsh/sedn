@@ -124,8 +124,8 @@ call "a blank in the string after a character" deny '[\\a"x y"]\n' Edit '{"old_s
 call "a Write that changes nothing in such a file" allow '[\\a;d\n 1]\n' Write '{"content":"[\\a;d\n 1]\n"}'
 call "a comment after a character and a blank may change" allow '[\\; ;d\n 1]\n' Edit '{"old_string":";d","new_string":";e"}'
 
-# --- a prefix reads the same with and without a blank after it
-for pair in '#_ foo 1|#_foo 1' '[#_ :a]|[#_:a]' '^ :a {}|^:a {}' '#_ #_ 1 2|#_#_ 1 2' '#_ ^ :a b 1|#_^:a b 1' '#_ ;c\n1 2|#_1 2'; do
+# --- a prefix reads the same with and without a blank after it, and so does what a character ends
+for pair in '[k \\{]|[k\\{]' '[1 \\b :a \\c nil \\d]|[1\\b :a\\c nil\\d]' '#t \\a|#t\\a' '#_ foo 1|#_foo 1' '[#_ :a]|[#_:a]' '^ :a {}|^:a {}' '#_ #_ 1 2|#_#_ 1 2' '#_ ^ :a b 1|#_^:a b 1' '#_ ;c\n1 2|#_1 2'; do
   a=${pair%|*} b=${pair#*|}
   call "$a to $b" allow "$a" Write "$(printf '%b' "$b" | jq -Rs '{content:.}')"
   call "$b to $a" allow "$b" Write "$(printf '%b' "$a" | jq -Rs '{content:.}')"
