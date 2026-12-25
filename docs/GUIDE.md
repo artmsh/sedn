@@ -199,8 +199,9 @@ if either text breaks a rule. An `old_string` that is not in the file, or is the
 `new_string`, gets no decision, since the tool refuses it, and neither does input that sedn cannot
 read. As in the tools, white space at the ends of `file_path` does not count.
 
-In a file with a character literal that runs into a comment or a string (`\a;why`), which sedn's lexer
-reads as one token, the first rule never holds. A space after the character helps.
+In a file with a character literal right before a comment, a string, another character or metadata
+(`\a;why`, `\a\b`), or a number right before a `#` (`1#{2}`), which sedn's lexer reads as one token, the
+first rule never holds. A space between the two helps.
 
 In Claude Code's `settings.json`:
 

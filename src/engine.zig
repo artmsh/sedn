@@ -532,15 +532,9 @@ pub const Kids = union(enum) {
     }
 };
 
-/// Whether atom i holds text that clojure.edn reads as the next form: a character
-/// ends at a ; " \ or ^, a number at a #.
+/// Whether the lexer ran on over the end of atom i.
 fn overruns(d: *const Doc, i: u32) bool {
-    const s = d.text(i);
-    return switch (d.tags[i]) {
-        .character => s.len > 2 and mem.findAny(u8, s[2..], ";\"\\^") != null,
-        .integer, .float => s[0] != '#' and mem.findScalar(u8, s, '#') != null,
-        else => false,
-    };
+    return doc_mod.overruns(d.tags[i], d.text(i));
 }
 
 /// Whether atom i and the token after it are one atom to clojure.edn, as a:b and

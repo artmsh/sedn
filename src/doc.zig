@@ -181,17 +181,21 @@ pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
     if (!std.mem.eql(Tag, ta.tags, tb.tags)) return false;
     for (ta.tags, 0..) |tag, i| {
         if (!std.mem.eql(u8, a[ta.starts[i]..ta.ends[i]], b[tb.starts[i]..tb.ends[i]])) return false;
-        if (swallows(tag, a[ta.starts[i]..ta.ends[i]])) return false;
+        if (overruns(tag, a[ta.starts[i]..ta.ends[i]])) return false;
         if (i == 0 or tag == .eof or !joins(ta.tags[i - 1], tag)) continue;
         if ((ta.starts[i] == ta.ends[i - 1]) != (tb.starts[i] == tb.ends[i - 1])) return false;
     }
     return true;
 }
 
-/// Whether the lexer read on where a character literal ends: \a;d is one token to
-/// it, and to Clojure the character \a and a comment.
-pub fn swallows(tag: Tag, text: []const u8) bool {
-    return tag == .character and text.len > 2 and std.mem.findAny(u8, text[2..], ";\"") != null;
+/// Whether an atom holds text that clojure.edn reads as the next form, or as a
+/// comment: a character ends at a ; " \ or ^, a number at a #.
+pub fn overruns(tag: Tag, text: []const u8) bool {
+    return switch (tag) {
+        .character => text.len > 2 and std.mem.findAny(u8, text[2..], ";\"\\^") != null,
+        .integer, .float => text[0] != '#' and std.mem.findScalar(u8, text, '#') != null,
+        else => false,
+    };
 }
 
 /// Whether `next` right after `tag` can read otherwise than with a space between
@@ -205,9 +209,8 @@ fn joins(tag: Tag, next: Tag) bool {
         else => {},
     }
     return switch (next) {
-        .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .string => false,
-        // A backslash ends any other atom, and not a character: \a\b is nothing Clojure reads.
-        .character => tag == .character,
+        // A backslash ends an atom, so it starts the next form.
+        .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .string, .character => false,
         else => true,
     };
 }
