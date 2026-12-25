@@ -296,8 +296,8 @@
   (reduce (fn [ts {:strs [old_string new_string replace_all]}]
             (let [out (map (fn [t]
                              (if (= "" old_string)
-                               (if (str/blank? (str t)) #{new_string} :unsaid)
-                               (if (nil? t) :absent
+                               (cond (= "" new_string) :absent (str/blank? (str t)) #{new_string} :else :unsaid)
+                               (if (or (nil? t) (= old_string new_string)) :absent
                                    ;; whether CR LF in new_string is read as LF is not said: either may be left
                                    (let [go #(replace-in (unix t) (unix old_string) % (contains? #{true "true"} replace_all)) a (go new_string) b (go (unix new_string))]
                                      (if (set? a) (into a b) a)))))

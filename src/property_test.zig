@@ -708,7 +708,8 @@ test "property: the text an Edit leaves keeps all that old_string did not match"
             const from = g.below(text.len + 1);
             const old = if (g.once(4)) try prose(g, 4, true) else text[from..@min(text.len, from + 1 + g.below(6))];
             const new = try prose(g, 5, false);
-            if (old.len == 0 or !std.unicode.utf8ValidateSlice(old)) return error.Discard;
+            // The tool refuses an edit to the same text.
+            if (old.len == 0 or mem.eql(u8, old, new) or !std.unicode.utf8ValidateSlice(old)) return error.Discard;
             const all = g.once(2);
             try g.note("text", text);
             try g.note("old", old);
