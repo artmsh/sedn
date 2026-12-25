@@ -175,6 +175,7 @@ pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
 /// token could make another token of it, both must have it or neither. False when
 /// in doubt, so also with a token the lexer reads wrongly. O(a + b).
 pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
     const ta = reader.tape.Tape.build(arena, a) catch return false;
     const tb = reader.tape.Tape.build(arena, b) catch return false;
     if (!std.mem.eql(Tag, ta.tags, tb.tags)) return false;
