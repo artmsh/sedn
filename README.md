@@ -171,8 +171,10 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
   comments and whitespace change. It splits a symbol or keyword at an inner colon, so `--check`
   finds an odd map in `{test:jvm 1}`, runs a character on over a comment (`\a;why`) and a number
   over a `#` (`1#{2}`); an op refuses to work in a collection that holds such a token and leaves it
-  as it is elsewhere. `--check` misses some duplicates: `1` beside `1N`, `[1]` beside `(1)`, and two maps or sets with the same
-  members in another order. A write finds those, but takes `1.5M` and `1.50M` for two keys, unlike Clojure.
+  as it is elsewhere. `--check` misses some duplicates: `1` beside `1N`, `[1]` beside `(1)`, two maps
+  or sets with the same members in another order, a tagged key held twice (`{#a 1 1 #a 1 2}`), and a
+  key of a `#:ns` map held with and without its namespace (`#:db{:a 1 :db/a 2}`). A write of one of
+  the two finds those, but takes `1.5M` and `1.50M` for two keys, unlike Clojure.
 
 ## Development
 

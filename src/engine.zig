@@ -1167,9 +1167,10 @@ pub const Engine = struct {
         for (text) |ch| if (ch & 0xC0 != 0x80) try out.append(self.a, if (ch == '\t') '\t' else ' ');
     }
 
-    /// The line end to write in c: that of the lines around, else the document's first.
-    fn lineEnd(self: *Engine, c: *const Coll) []const u8 {
-        const items = c.items.items;
+    /// The line end to write in c after its first n items, when those after them
+    /// are being removed: that of the lines around, else the document's first.
+    fn lineEnd(self: *Engine, c: *const Coll, n: usize) []const u8 {
+        const items = c.items.items[0..n];
         if (crlfIn(c.tail)) |crlf| return if (crlf) "\r\n" else "\n";
         for (0..@min(items.len, 4)) |k| {
             if (crlfIn(items[items.len - 1 - k].gap)) |crlf| return if (crlf) "\r\n" else "\n";
@@ -1213,7 +1214,7 @@ pub const Engine = struct {
         const before = c.tail[0..cut];
         const after = c.tail[cut..];
         const comment = mem.findScalar(u8, before, ';') != null;
-        const nl = self.lineEnd(c);
+        const nl = self.lineEnd(c, items.len);
         var gap: []const u8 = undefined;
         if (last) |at| {
             const last_gap = items[at].gap;
@@ -1225,7 +1226,11 @@ pub const Engine = struct {
                 gap = try self.cat(&.{ kept, nl, try self.indentOf(c) });
             } else {
                 gap = if (n > stride and last_gap.len > 0 and isBlank(last_gap)) last_gap else " ";
-                if (after.len > 0 and !isSpace(before) and isSpace(gap)) gap = try self.cat(&.{ ",", gap });
+                if (after.len > 0 and !isSpace(before)) {
+                    // The comma that ends the last entry stays, with the text before it.
+                    const own = if (mem.findScalarLast(u8, gap, ',')) |k| gap[k + 1 ..] else gap;
+                    gap = try self.cat(&.{ mem.trimEnd(u8, before, " \t"), own });
+                }
             }
             if (after.len > 0) c.tail = after;
         } else {
@@ -1257,7 +1262,7 @@ pub const Engine = struct {
         const items = c.items.items;
         const second: []const u8 = if (vi.len > 1) items[vi[1]].gap else "";
         const multiline = if (vi.len > 1) hasNl(second) else hasNl(items[0].gap) or hasNl(c.tail) or try self.spansLines(c);
-        const sep = if (multiline) try self.cat(&.{ self.lineEnd(c), try self.indentOf(c) }) else if (second.len > 0 and isBlank(second)) second else " ";
+        const sep = if (multiline) try self.cat(&.{ self.lineEnd(c, items.len), try self.indentOf(c) }) else if (second.len > 0 and isBlank(second)) second else " ";
         for (new[1..]) |*it| it.gap = sep;
         new[0].gap = items[0].gap;
         items[0].gap = sep;
@@ -1267,7 +1272,7 @@ pub const Engine = struct {
     /// Removes items a..b (one entry) and joins the text around them. Comments
     /// stay, except one that ends the removed entry's own line.
     fn removeRange(self: *Engine, c: *Coll, a: usize, b: usize) Error!void {
-        try self.unlink(c, a, if (b + 1 < c.items.items.len) b + 1 else null);
+        try self.unlink(c, a, b, if (b + 1 < c.items.items.len) b + 1 else null);
         try c.items.replaceRange(self.a, a, b - a + 1, &.{});
     }
 
@@ -1281,7 +1286,7 @@ pub const Engine = struct {
         for (ranges) |r| {
             // The first item after the range that stays.
             const next: ?usize = if (r[1] + 1 >= len) null else if (r[1] + 1 == prev_start) after else r[1] + 1;
-            try self.unlink(c, r[0], next);
+            try self.unlink(c, r[0], r[1], next);
             after = next;
             prev_start = r[0];
         }
@@ -1301,10 +1306,10 @@ pub const Engine = struct {
         c.items.shrinkRetainingCapacity(w);
     }
 
-    /// The text around items a..(the next item) joined as it reads once they are gone,
+    /// The text around items a..b joined as it reads once they are gone,
     /// written to item next (the first after them that stays) or the tail.
     /// Items before a are still there.
-    fn unlink(self: *Engine, c: *Coll, a: usize, next: ?usize) Error!void {
+    fn unlink(self: *Engine, c: *Coll, a: usize, b: usize, next: ?usize) Error!void {
         const items = c.items.items;
         const gb = items[a].gap;
         const has_next = next != null;
@@ -1334,7 +1339,7 @@ pub const Engine = struct {
             } else {
                 // The closer shared the line and moves up to what is left.
                 const kept = mem.trimEnd(u8, gb, blank_chars);
-                joined = if (kept.len == 0) ga else try self.cat(&.{ kept, self.lineEnd(c), ga });
+                joined = if (kept.len == 0) ga else try self.cat(&.{ kept, self.lineEnd(c, b + 1), ga });
             }
         }
         if (next) |n| {
@@ -2634,10 +2639,10 @@ pub const Engine = struct {
             _ = try self.run(prog, .none, &outs);
             if (outs.items.len > 0 and outs.items[0] != .none) {
                 try t.items.append(self.a, .{
-                    .gap = if (openComment(t.tail)) try self.cat(&.{ t.tail, self.lineEnd(t) }) else if (t.tail.len == 0 and t.items.items.len > 0) " " else t.tail,
+                    .gap = if (openComment(t.tail)) try self.cat(&.{ t.tail, self.lineEnd(t, t.items.items.len) }) else if (t.tail.len == 0 and t.items.items.len > 0) " " else t.tail,
                     .form = outs.items[0],
                 });
-                t.tail = self.lineEnd(t);
+                t.tail = self.lineEnd(t, t.items.items.len);
             }
         } else {
             var gone: Gone = .empty;
