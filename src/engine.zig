@@ -345,6 +345,29 @@ const Num = union(enum) {
         };
     }
 
+    /// By exact value: 9007199254740993 is more than 9007199254740992.0.
+    fn less(x: Num, y: Num) bool {
+        switch (x) {
+            .int => |i| switch (y) {
+                .int => |j| return i < j,
+                .float => |g| {
+                    if (g >= 0x1p63) return true;
+                    if (g < -0x1p63) return false;
+                    const whole: i64 = @intFromFloat(@floor(g));
+                    return i < whole or (i == whole and g > @floor(g));
+                },
+            },
+            .float => |f| switch (y) {
+                .int => |j| {
+                    if (f >= 0x1p63) return false;
+                    if (f < -0x1p63) return true;
+                    return @as(i64, @intFromFloat(@floor(f))) < j;
+                },
+                .float => |g| return f < g,
+            },
+        }
+    }
+
     fn asFloat(n: Num) f64 {
         return switch (n) {
             .int => |i| @floatFromInt(i),
@@ -447,6 +470,12 @@ fn isInt(f: Form) bool {
     return t.tag == .integer and !ratio(f) and reader.parser.decodeInteger(t.text) == .integer;
 }
 
+/// The character a character literal stands for.
+fn charOf(f: Form) ?u21 {
+    const t = atomToken(f) orelse return null;
+    return if (t.tag == .character) reader.parser.decodeCharacter(t.text) else null;
+}
+
 fn stringBody(f: Form) ?[]const u8 {
     const t = atomToken(f) orelse return null;
     return if (t.tag == .string) t.text[1 .. t.text.len - 1] else null;
@@ -454,27 +483,27 @@ fn stringBody(f: Form) ?[]const u8 {
 
 /// The values of a collection, in order, discards left out.
 pub const Kids = union(enum) {
-    src: struct { d: *const Doc, i: u32, close: u32 },
+    src: struct { eng: *Engine, d: *const Doc, i: u32, close: u32 },
     coll: struct { c: *const Coll, i: usize = 0 },
 
-    pub fn of(f: Form) ?Kids {
+    pub fn of(eng: *Engine, f: Form) ?Kids {
         switch (f) {
             .none => return null,
             .coll => |c| return .{ .coll = .{ .c = c } },
             .src => |s| {
                 const sh = shapeOf(s);
                 if (sh.kind == .atom) return null;
-                return .{ .src = .{ .d = s.doc, .i = sh.at + 1, .close = s.doc.pairs[sh.at] } };
+                return .{ .src = .{ .eng = eng, .d = s.doc, .i = sh.at + 1, .close = s.doc.pairs[sh.at] } };
             },
         }
     }
 
-    pub fn next(k: *Kids) error{Syntax}!?Form {
+    pub fn next(k: *Kids) Error!?Form {
         switch (k.*) {
             .src => |*it| {
-                while (it.i < it.close and it.d.tags[it.i] == .hash_discard) it.i = try it.d.skip(it.i + 1, 1);
+                while (it.i < it.close and it.d.tags[it.i] == .hash_discard) it.i = try it.eng.childEnd(it.d, it.i + 1);
                 if (it.i >= it.close) return null;
-                const e = try it.d.skip(it.i, 1);
+                const e = try it.eng.childEnd(it.d, it.i);
                 defer it.i = e;
                 return .{ .src = .{ .doc = it.d, .tok = it.i, .end = e } };
             },
@@ -489,6 +518,23 @@ pub const Kids = union(enum) {
         }
     }
 };
+
+/// Whether the lexer cut the text after atom i in the wrong place. It makes two
+/// tokens of a:b and :http://x.y/z, and one of \a;why and \a"x".
+fn runsOn(d: *const Doc, i: u32) bool {
+    switch (d.tags[i]) {
+        .character => if (d.ends[i] - d.starts[i] > 2 and mem.findAny(u8, d.text(i)[2..], ";\"\\") != null) return true,
+        .symbol, .keyword, .auto_keyword, .integer, .float, .kw_nil, .kw_true, .kw_false, .tagged_literal, .namespaced_map => {},
+        else => return false,
+    }
+    if (d.ends[i] != d.starts[i + 1]) return false;
+    return switch (d.tags[i + 1]) {
+        .symbol, .keyword, .auto_keyword, .integer, .float, .kw_nil, .kw_true, .kw_false, .character => true,
+        // a@b is a symbol in EDN.
+        .deref, .backtick, .unquote, .splice_unquote => true,
+        else => false,
+    };
+}
 
 /// Whether a and b are the one form, not two equal ones.
 fn same(a: Form, b: Form) bool {
@@ -675,16 +721,29 @@ pub const Engine = struct {
         }
     }
 
-    /// textOf for a message: at most 60 characters, and never past a line end.
+    /// textOf for a message.
     fn show(self: *Engine, f: Form) Error![]const u8 {
-        const t = try self.textOf(f);
-        var n: usize = 0;
-        var i: usize = 0;
-        while (i < t.len and n < 60 and t[i] != '\n' and t[i] != '\r') : (n += 1) {
-            i += 1;
-            while (i < t.len and t[i] & 0xC0 == 0x80) i += 1;
-        }
-        return if (i == t.len) t else self.cat(&.{ t[0..i], "..." });
+        return doc_mod.quote(self.a, try self.textOf(f));
+    }
+
+    /// The token after the form at token i, a child of a collection the op reads.
+    /// Fails when the lexer cut an atom of it wrong, for then this collection has
+    /// other children than the ones seen here. O(tokens outside its brackets).
+    fn childEnd(self: *Engine, d: *const Doc, i: u32) Error!u32 {
+        const end = try d.skip(i, 1);
+        var k = i;
+        while (k < end) switch (d.tags[k]) {
+            .lparen, .lbracket, .lbrace, .hash_set, .hash_fn => k = d.pairs[k] + 1,
+            else => {
+                if (runsOn(d, k)) {
+                    var last = k;
+                    while (d.tags[last] != .character and runsOn(d, last)) last += 1;
+                    return self.fail("the reader takes {s} apart wrongly, so sedn cannot work in what holds it", .{try doc_mod.quote(self.a, d.src[d.starts[k]..d.ends[last]])});
+                }
+                k += 1;
+            },
+        };
+        return end;
     }
 
     /// Appends the forms of tokens [from, stop) to c, each with the text before it.
@@ -693,7 +752,7 @@ pub const Engine = struct {
         var i = from;
         while (i < stop) {
             const disc = d.tags[i] == .hash_discard;
-            const e = try d.skip(if (disc) i + 1 else i, 1);
+            const e = try self.childEnd(d, if (disc) i + 1 else i);
             try c.items.append(self.a, .{
                 .gap = d.src[prev..d.starts[i]],
                 .form = .{ .src = .{ .doc = d, .tok = i, .end = e } },
@@ -799,8 +858,8 @@ pub const Engine = struct {
         switch (kind) {
             .atom => return mem.eql(u8, atomText(a), atomText(b)),
             .vector, .list, .top => {
-                var x = Kids.of(a).?;
-                var y = Kids.of(b).?;
+                var x = Kids.of(self, a).?;
+                var y = Kids.of(self, b).?;
                 while (true) {
                     const p = try x.next();
                     const q = try y.next();
@@ -810,11 +869,11 @@ pub const Engine = struct {
             },
             .set => {
                 var n: usize = 0;
-                var x = Kids.of(a).?;
+                var x = Kids.of(self, a).?;
                 while (try x.next()) |p| : (n += 1) {
                     if (!try self.hasMember(b, p)) return false;
                 }
-                var y = Kids.of(b).?;
+                var y = Kids.of(self, b).?;
                 while (try y.next()) |_| {
                     if (n == 0) return false;
                     n -= 1;
@@ -823,13 +882,13 @@ pub const Engine = struct {
             },
             .map => {
                 var n: usize = 0;
-                var x = Kids.of(a).?;
+                var x = Kids.of(self, a).?;
                 while (try x.next()) |k| : (n += 1) {
                     const v = (try x.next()) orelse return self.oddMap();
                     const w = (try self.getKey(b, try self.qualified(nsOf(a), k))) orelse return false;
                     if (!try self.eql(v, w)) return false;
                 }
-                var y = Kids.of(b).?;
+                var y = Kids.of(self, b).?;
                 while (try y.next()) |_| {
                     _ = (try y.next()) orelse return self.oddMap();
                     if (n == 0) return false;
@@ -841,7 +900,7 @@ pub const Engine = struct {
     }
 
     fn hasMember(self: *Engine, set: Form, x: Form) Error!bool {
-        var it = Kids.of(set).?;
+        var it = Kids.of(self, set).?;
         while (try it.next()) |m| {
             if (try self.eql(m, x)) return true;
         }
@@ -918,7 +977,7 @@ pub const Engine = struct {
     }
 
     fn getKey(self: *Engine, map: Form, key: Form) Error!?Form {
-        var it = Kids.of(map) orelse return null;
+        var it = Kids.of(self, map) orelse return null;
         const ns = nsOf(map);
         while (try it.next()) |k| {
             const v = (try it.next()) orelse return self.oddMap();
@@ -949,7 +1008,7 @@ pub const Engine = struct {
     /// Whether elem is a map holding every entry of the selector map.
     fn matches(self: *Engine, elem: Form, sel: Form) Error!bool {
         if (kindOf(elem) != .map) return false;
-        var it = Kids.of(sel).?;
+        var it = Kids.of(self, sel).?;
         while (try it.next()) |k| {
             const want = (try it.next()) orelse return self.oddMap();
             const got = (try self.getKey(elem, try self.qualified(nsOf(sel), k))) orelse return false;
@@ -981,7 +1040,7 @@ pub const Engine = struct {
             .each, .indexed, .nth => {
                 const kind = kindOf(f);
                 if (kind == .atom) return;
-                var it = Kids.of(f).?;
+                var it = Kids.of(self, f).?;
                 switch (path[0]) {
                     .each => if (kind == .map) {
                         const ns = nsOf(f);
@@ -1003,7 +1062,7 @@ pub const Engine = struct {
                         if (kind == .map) return self.fail("xth takes a sequence, not a map", .{});
                         var idx = n;
                         if (idx < 0) {
-                            var counter = Kids.of(f).?;
+                            var counter = Kids.of(self, f).?;
                             while (try counter.next()) |_| idx += 1;
                             if (idx < 0) return;
                         }
@@ -1021,7 +1080,7 @@ pub const Engine = struct {
     fn selectSeg(self: *Engine, f: Form, seg: Form, rest: []const Step, out: *std.ArrayList(Form)) Error!void {
         const kind = kindOf(f);
         if (kind == .atom) return;
-        var it = Kids.of(f).?;
+        var it = Kids.of(self, f).?;
         const cls = self.classify(seg, kind, false) catch |e| {
             // A lens over what is not there names nothing.
             if (e == error.Fail and !self.create) return;
@@ -1043,7 +1102,7 @@ pub const Engine = struct {
             .index => |n| {
                 var idx = n;
                 if (idx < 0) {
-                    var counter = Kids.of(f).?;
+                    var counter = Kids.of(self, f).?;
                     while (try counter.next()) |_| idx += 1;
                     if (idx < 0) return;
                 }
@@ -1367,7 +1426,7 @@ pub const Engine = struct {
             if (mem.find(u8, tags, pre)) |k| tags = try self.cat(&.{ tags[0..k], tags[k + pre.len ..] });
         }
         var parts: std.ArrayList([]const u8) = .empty;
-        var it = Kids.of(f).?;
+        var it = Kids.of(self, f).?;
         while (try it.next()) |x| {
             if (kind == .map) {
                 const k = (try self.valueKey(try self.qualified(ns, x), depth + 1)) orelse return null;
@@ -1639,7 +1698,7 @@ pub const Engine = struct {
         }
         const bad = "an entry is a [key value] vector, not {s}";
         if (kindOf(pair) != .vector) return self.fail(bad, .{try self.show(pair)});
-        var it = Kids.of(pair).?;
+        var it = Kids.of(self, pair).?;
         const nk = try it.next();
         const nv = try it.next();
         if (nv == null or (try it.next()) != null) {
@@ -1836,7 +1895,7 @@ pub const Engine = struct {
     /// The entries of a map, with the keys as they read outside it.
     fn entriesOf(self: *Engine, m: Form, out: *std.ArrayList([2]Form)) Error!void {
         const ns = nsOf(m);
-        var it = Kids.of(m).?;
+        var it = Kids.of(self, m).?;
         while (try it.next()) |k| {
             const v = (try it.next()) orelse return self.oddMap();
             try out.append(self.a, .{ try self.outside(ns, k), v });
@@ -1867,10 +1926,10 @@ pub const Engine = struct {
             },
             .map => {
                 var entries: std.ArrayList([2]Form) = .empty;
-                for (xs) |x| switch (kindOf(x)) {
+                for (xs) |x| if (!isNil(x)) switch (kindOf(x)) {
                     .map => try self.entriesOf(x, &entries),
                     .vector => {
-                        var it = Kids.of(x).?;
+                        var it = Kids.of(self, x).?;
                         const k = try it.next();
                         const v = try it.next();
                         if (v == null or (try it.next()) != null) return self.fail("conj onto a map takes a map or a [key value] pair", .{});
@@ -1936,6 +1995,10 @@ pub const Engine = struct {
             if (isNil(f)) continue;
             if (stringBody(f)) |body| {
                 try buf.appendSlice(self.a, body);
+            } else if (charOf(f)) |ch| {
+                var utf8: [4]u8 = undefined;
+                // A character of the reader is no surrogate, so it has an encoding.
+                try escapeInto(self.a, &buf, utf8[0 .. std.unicode.utf8Encode(ch, &utf8) catch unreachable]);
             } else {
                 try escapeInto(self.a, &buf, try self.textOf(f));
             }
@@ -1944,15 +2007,15 @@ pub const Engine = struct {
         slot.* = try self.atom(buf.items);
     }
 
-    const SortKey = struct { int: ?i64, text: []const u8, forms: [2]Form };
+    const SortKey = struct { num: ?Num, text: []const u8, forms: [2]Form };
 
     fn sortLess(_: void, x: SortKey, y: SortKey) bool {
-        if (x.int != null and y.int != null) return x.int.? < y.int.?;
-        if ((x.int == null) != (y.int == null)) return x.int != null;
+        if (x.num != null and y.num != null) return x.num.?.less(y.num.?);
+        if ((x.num == null) != (y.num == null)) return x.num != null;
         return mem.lessThan(u8, x.text, y.text);
     }
 
-    /// What a form sorts by when it is no integer: a string by its characters.
+    /// What a form sorts by when it is no Num: a string by its characters.
     fn sortText(self: *Engine, f: Form) Error![]const u8 {
         const body = stringBody(f) orelse return self.textOf(f);
         const plain = reader.parser.Parser.unescape(self.a, body) catch |e| switch (e) {
@@ -1963,9 +2026,10 @@ pub const Engine = struct {
     }
 
     /// Sorts the elements of a vector, list or set, or the entries of a map by
-    /// key: integers by value and before everything else, strings by their
-    /// characters, the rest by their text. The layout stays where it was and the forms move through it, so a
-    /// comment keeps its line, not its entry.
+    /// key: decimal integers and finite floats by value and before everything
+    /// else, strings by their characters, the rest by their text. The layout stays
+    /// where it was and the forms move through it, so a comment keeps its line,
+    /// not its entry.
     fn sort(self: *Engine, slot: *Form) Error!void {
         if (isNil(slot.*)) return;
         if (kindOf(slot.*) == .atom) return self.fail("cannot sort {s}", .{try self.show(slot.*)});
@@ -1976,7 +2040,7 @@ pub const Engine = struct {
         const keys = try self.a.alloc(SortKey, vi.len / stride);
         for (keys, 0..) |*k, i| {
             const f = c.items.items[vi[i * stride]].form;
-            k.* = .{ .int = intOf(f), .text = try self.sortText(f), .forms = .{ f, c.items.items[vi[i * stride + stride - 1]].form } };
+            k.* = .{ .num = Num.of(f), .text = try self.sortText(f), .forms = .{ f, c.items.items[vi[i * stride + stride - 1]].form } };
         }
         mem.sort(SortKey, keys, {}, sortLess);
         for (keys, 0..) |k, i| {
@@ -2009,7 +2073,7 @@ pub const Engine = struct {
                         for (entries.items) |e| try xs.append(self.a, try self.seqOf(.vector, &e));
                         continue;
                     }
-                    var it = Kids.of(x) orelse return self.fail("into takes collections, not {s}", .{try self.show(x)});
+                    var it = Kids.of(self, x) orelse return self.fail("into takes collections, not {s}", .{try self.show(x)});
                     while (try it.next()) |e| try xs.append(self.a, e);
                 }
                 try self.conj(slot, xs.items);
@@ -2045,7 +2109,7 @@ pub const Engine = struct {
                 if (kindOf(slot.*) != .map) return self.fail("{t} takes a map, not {s}", .{ f, try self.show(slot.*) });
                 const ns = nsOf(slot.*);
                 var list: std.ArrayList(Form) = .empty;
-                var it = Kids.of(slot.*).?;
+                var it = Kids.of(self, slot.*).?;
                 while (try it.next()) |k| {
                     const v = (try it.next()) orelse return self.oddMap();
                     try list.append(self.a, if (f == .keys) try self.outside(ns, k) else v);
@@ -2055,7 +2119,7 @@ pub const Engine = struct {
             .count => {
                 var n: usize = 0;
                 if (!isNil(slot.*)) {
-                    var it = Kids.of(slot.*) orelse return self.fail("cannot count {s}", .{try self.show(slot.*)});
+                    var it = Kids.of(self, slot.*) orelse return self.fail("cannot count {s}", .{try self.show(slot.*)});
                     while (try it.next()) |_| n += 1;
                     if (kindOf(slot.*) == .map) n /= 2;
                 }
@@ -2063,7 +2127,7 @@ pub const Engine = struct {
             },
             .first, .last => {
                 if (isNil(slot.*)) return;
-                var it = Kids.of(slot.*) orelse return self.fail("{t} takes a collection, not {s}", .{ f, try self.show(slot.*) });
+                var it = Kids.of(self, slot.*) orelse return self.fail("{t} takes a collection, not {s}", .{ f, try self.show(slot.*) });
                 const map = kindOf(slot.*) == .map;
                 var found: [2]Form = .{ .none, .none };
                 while (try it.next()) |x| {
@@ -2128,7 +2192,7 @@ pub const Engine = struct {
         const ns = nsOf(f);
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         var is_key = true;
-        var it = Kids.of(f).?;
+        var it = Kids.of(self, f).?;
         while (try it.next()) |x| {
             try self.distinct(x);
             defer is_key = kind != .map or !is_key;
@@ -2166,7 +2230,7 @@ pub const Engine = struct {
     fn pathOf(self: *Engine, f: Form) Error![]const Step {
         if (kindOf(f) != .vector) return self.fail("a path is a vector, not {s}", .{try self.show(f)});
         var list: std.ArrayList(Step) = .empty;
-        var it = Kids.of(f).?;
+        var it = Kids.of(self, f).?;
         while (try it.next()) |x| try list.append(self.a, .{ .seg = x });
         return list.items;
     }
@@ -2177,7 +2241,7 @@ pub const Engine = struct {
 
     fn formsOf(self: *Engine, f: Form) Error![]const Form {
         var list: std.ArrayList(Form) = .empty;
-        var it = Kids.of(f).?;
+        var it = Kids.of(self, f).?;
         while (try it.next()) |x| try list.append(self.a, x);
         return list.items;
     }
@@ -2292,7 +2356,7 @@ pub const Engine = struct {
             .first_in => |ks| {
                 const k = kindOf(f);
                 if (k != .vector and k != .list) return false;
-                var it = Kids.of(f).?;
+                var it = Kids.of(self, f).?;
                 const x = (try it.next()) orelse return false;
                 return self.hasMember(ks, x);
             },
@@ -2341,7 +2405,7 @@ pub const Engine = struct {
     fn isEmpty(self: *Engine, f: Form) Error!bool {
         if (isNil(f)) return true;
         if (stringBody(f)) |b| return b.len == 0;
-        var it = Kids.of(f) orelse return self.fail("empty? takes a collection or a string, not {s}", .{try self.show(f)});
+        var it = Kids.of(self, f) orelse return self.fail("empty? takes a collection or a string, not {s}", .{try self.show(f)});
         return (try it.next()) == null;
     }
 
@@ -2370,7 +2434,7 @@ pub const Engine = struct {
         for (forms.items.items) |item| {
             if (item.discard) continue;
             if (kindOf(item.form) != .list) return self.fail("program: expected (op ...), found {s}", .{try self.show(item.form)});
-            var it = Kids.of(item.form).?;
+            var it = Kids.of(self, item.form).?;
             const head = (try it.next()) orelse return self.fail("program: () names no op", .{});
             const name = symbolName(head) orelse return self.fail("program: {s} is not an op", .{try self.show(head)});
             var list: std.ArrayList(Form) = .empty;

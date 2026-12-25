@@ -139,7 +139,7 @@ test "dissoc-in removes an entry and closes the gap" {
     try t("(dissoc-in [:zz])", "{:a 1}", "{:a 1}");
     try t("(dissoc-in [:a :zz])", "{:a 1}", "{:a 1}");
     try t("(dissoc-in [:a :b])", "{:a {:b 1 :c 2}}", "{:a {:c 2}}");
-    try t("(dissoc-in [1])", "[:a:b:c]", "[:a :c]");
+    try t("(dissoc-in [1])", "[:a\"b\":c]", "[:a :c]");
 }
 
 test "dissoc-in keeps comments, except the one ending the removed line" {
@@ -1148,7 +1148,7 @@ const Path = struct { text: []const u8, index: bool };
 fn walk(e: *Engine, f: engine.Form, prefix: []const u8, out: *std.ArrayList(Path), limit: usize) !void {
     if (out.items.len >= limit) return;
     const kind = engine.kindOf(f);
-    var it = engine.Kids.of(f) orelse return;
+    var it = engine.Kids.of(e, f) orelse return;
     switch (kind) {
         .map => while (try it.next()) |k| {
             const v = (try it.next()).?;
