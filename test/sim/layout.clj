@@ -110,7 +110,11 @@
     (cond (= m n) [(range m)]
           (< m n) (let [new (repeat (- n m) nil)]
                     (cond-> [(concat (range m) new)] (list? v) (conj (concat new (range m)))))
-          :else (or (seq (subsequences m n (fn [i j] (fits? (nth ua i) (nth ps j))))) [nil]))))
+          :else (or (seq (if (set? v)
+                               ;; a write that made members equal: any of them may be the one that stayed
+                               (subsequences m n (constantly true))
+                               (subsequences m n (fn [i j] (fits? (nth ua i) (nth ps j))))))
+                    [nil]))))
 
 (defn- check-gaps [al ga gb]
   (let [m (dec (count ga)) n (dec (count gb)) kept (set al)

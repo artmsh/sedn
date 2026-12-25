@@ -244,7 +244,7 @@
               (:tagged) (cons (str "#" (:tag n)) (go (:form n)))
               :meta (concat ["^"] (go (:meta n)) (go (:form n)))
               :discard (cons "#_" (go (:form n)))
-              (concat [(str/trim (subs s (:s n) (:body n)))] (mapcat go (:items n)) [(subs s (max (:body n) (dec (:e n))) (:e n))])))]
+              (concat [(str/replace (subs s (:s n) (:body n)) #"[\s,]" "")] (mapcat go (:items n)) [(subs s (max (:body n) (dec (:e n))) (:e n))])))]
     (mapcat go (:items (e/parse s)))))
 
 (defn- edn? [s] (and (docs/strict s) (not (docs/clojure-only? s))))

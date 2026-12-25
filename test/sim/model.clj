@@ -163,13 +163,19 @@
           (keyword? k) (keyword (name k))
           :else (symbol (name k)))))
 
+(defn- raw-key "Known gap SIM-1: the key k of map x as it lands in map m." [m x k]
+  (let [r (short-key x k)]
+    (if (and (:sim/ns (meta m)) (or (keyword? r) (symbol? r)) (= "_" (namespace r)))
+      (if (keyword? r) (keyword (name r)) (symbol (name r)))
+      r)))
+
 (defn- entry? [x] (and (vector? x) (= 2 (count x))))
 
 (defn- conj* [c x]
   (let [i (inner c)]
     (cond
       (nil? i) (with-meta [x] nil)
-      (map? i) (cond (map? x) (rewrap c (reduce (fn [m [k v]] (assoc m (if (quirk? :SIM-1) (short-key x k) k) v)) i x))
+      (map? i) (cond (map? x) (rewrap c (reduce (fn [m [k v]] (assoc m (if (quirk? :SIM-1) (raw-key i x k) k) v)) i x))
                      (entry? x) (rewrap c (assoc i (first x) (second x)))
                      (nil? x) (if (quirk? :SIM-23) (fail! "conj of nil onto a map") c)
                      (tagged-literal? x) (unsaid! "conj of a tagged value onto a map")
@@ -375,7 +381,11 @@
 (defn- both [a b]
   {:view (fn [x] (concat ((:view a) x) ((:view b) x)))
    :upd (fn [f x] ((:upd b) f ((:upd a) f x)))
-   :locs (fn [x] (concat ((:locs a) x) ((:locs b) x)))})
+   :locs (fn [x] (let [la (doall ((:locs a) x))]
+                   (concat la (if (some (comp empty? first) la)
+                                (try (doall ((:locs b) x))
+                                     (catch clojure.lang.ExceptionInfo _ (unsaid! "an error beside a delete of the whole value")))
+                                ((:locs b) x)))))})
 
 (defn- conditionally [p]
   {:view (fn [x] (if (p x) [x] []))

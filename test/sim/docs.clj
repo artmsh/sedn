@@ -218,7 +218,7 @@
 (defn- by-look
   "The known gap that shows in failure f itself."
   [c f]
-  (let [err (str (:got f)) ops (str/join " " (:ops c)) text (str (:doc c) ops (second (:bind c)))]
+  (let [err (str (:got f)) ops (str/join " " (:ops c)) text (str/join " " [(:doc c) ops (second (:bind c))])]
     (cond
       (re-find #"[^\s,()\[\]{}\";:#^]:[^\s,()\[\]{}\";]" text) :SIM-9
       (re-find #"(?<!\\)\\(newline|space|[^\s])[;\"]" text) :SIM-17
@@ -375,8 +375,9 @@
     (re-find #"[^\x00-\x7f]" s) :SIM-4
     (re-find #"\\.\w*[;\"\\]" s) :SIM-17
     (re-find #"\r(?!\n)" s) :SIM-21
+    (re-find #"#:\d" s) :SIM-22
     (= [:check-refuses "Invalid number"] (:class f)) (when (re-find #"\d#" s) :SIM-22)
-    (contains? #{"Metadata can" "Metadata must" "No dispatch macro for: /" "Invalid token"} (second (:class f))) :SIM-22
+    (contains? #{"Metadata can" "Metadata must" "No dispatch macro for: /" "Invalid token" "Reader tag must be a symbol"} (second (:class f))) :SIM-22
     (str/starts-with? (str (second (:class f))) "Namespaced map must specify") :SIM-22
     (str/starts-with? (str (second (:class f))) "Unknown symbolic value: ##") :SIM-22))
 
