@@ -1076,6 +1076,71 @@ test "a first form is kept apart from a discarded one before it" {
     });
 }
 
+test "a collection with atoms the lexer runs together or splits is refused, and passed through off the path" {
+    try table(&.{
+        .{ .p = "(dissoc-in [1])", .i = "[:http://x.y/z 1 2]" },
+        .{ .p = "(get-in [0])", .i = "[a:b 1]" },
+        .{ .p = "(count)", .i = "[1 a:b]" },
+        .{ .p = "(dissoc-in [:x])", .i = "{:a:b 1 :x 2}" },
+        .{ .p = "(update each str)", .i = "#{x:y}" },
+        .{ .p = "(conj 1)", .i = "(a :b nil:c)" },
+        .{ .p = "(conj 1)", .i = "[1:b]" },
+        .{ .p = "(conj 1)", .i = "[a@b]" },
+        .{ .p = "(conj 1)", .i = "[#a:b c]" },
+        .{ .p = "(conj 1)", .i = "[#t a:b]" },
+        .{ .p = "(conj 1)", .i = "[^a:b c]" },
+        .{ .p = "(conj 1)", .i = "[#_a:b 1]" },
+        .{ .p = "(conj 1)", .i = "['a:b]" },
+        .{ .p = "(str \"x\")", .i = "a:b" },
+        .{ .p = "(assoc-in [:k] \\b)", .i = "{:k \\a;why\n}" },
+        .{ .p = "(conj 1)", .i = "[\\newline;c\n]" },
+        .{ .p = "(conj 1)", .i = "[\\a\"x\"]" },
+        .{ .p = "(conj 1)", .i = "[\\a\\b]" },
+        .{ .p = "(conj 1)", .i = "[\\\\;x\n]" },
+        .{ .p = "(assoc-in [:b] 2)", .i = "{:u [:http://x.y/z] :c [\\a;why\n] :b 1}", .w = "{:u [:http://x.y/z] :c [\\a;why\n] :b 2}", .unread = true },
+        .{ .p = "(get-in [:u])", .i = "{:u [a:b]}", .w = "[a:b]\n", .unread = true },
+        .{ .p = "(conj \\b)", .i = "[\\; \\\" \\a]", .w = "[\\; \\\" \\a \\b]" },
+        .{ .p = "(conj 1)", .i = "[\"a\"b[1]c{}\\a #t\"x\"]", .w = "[\"a\"b[1]c{}\\a #t\"x\" 1]" },
+        .{ .p = "(conj 1)", .i = "[a/b :a/b #a#b 0 1.5 -1 ##Inf nil]", .w = "[a/b :a/b #a#b 0 1.5 -1 ##Inf nil 1]" },
+        .{ .p = "(assoc-in [:http://x.y/z] 1)", .i = "{}" },
+        .{ .p = "(assoc-in [:u] test:jvm)", .i = "{}" },
+    });
+}
+
+test "a refusal of atoms that touch names them" {
+    try fails("(dissoc-in [1])", "[1 :http://x.y/z 2]", ":http://x.y/z");
+    try fails("(conj 1)", "[\\a;why\n]", "\\a;why");
+}
+
+test "sort puts integers and floats together by value" {
+    try table(&.{
+        .{ .p = "(sort)", .i = "[10 9 1.5 -3]", .w = "[-3 1.5 9 10]" },
+        .{ .p = "(sort)", .i = "[2 -0.5 1e3 1 1.0 :a \"b\" ##Inf 1/2 0x1 1e999]", .w = "[-0.5 1 1.0 2 1e3 \"b\" ##Inf 0x1 1/2 1e999 :a]" },
+        .{ .p = "(sort)", .i = "[9007199254740993 9007199254740992.0 9007199254740992]", .w = "[9007199254740992.0 9007199254740992 9007199254740993]" },
+        .{ .p = "(sort)", .i = "[9223372036854775807 1e300 9223372036854775808.0 -1e300 -9223372036854775808 -1.5 -1]", .w = "[-1e300 -9223372036854775808 -1.5 -1 9223372036854775807 9223372036854775808.0 1e300]" },
+        .{ .p = "(sort)", .i = "{2.5 :a 1 :b}", .w = "{1 :b 2.5 :a}" },
+    });
+}
+
+test "str takes a character as what it stands for" {
+    try table(&.{
+        .{ .p = "(str \\a)", .i = "\"x\"", .w = "\"xa\"" },
+        .{ .p = "(str)", .i = "\\newline", .w = "\"\\n\"" },
+        .{ .p = "(str \\\" \\\\ \\tab)", .i = "\"x\"", .w = "\"x\\\"\\\\\\t\"" },
+        .{ .p = "(str \\u00e9 \\o101)", .i = "\"x\"", .w = "\"xéA\"" },
+        .{ .p = "(str [\\a])", .i = "\"x\"", .w = "\"x[\\\\a]\"" },
+    });
+}
+
+test "conj of nil onto a map changes nothing" {
+    try table(&.{
+        .{ .p = "(conj nil)", .i = "{}", .w = "{}" },
+        .{ .p = "(conj nil {:a 1} nil)", .i = "{:b 1}", .w = "{:b 1 :a 1}" },
+        .{ .p = "(into [nil])", .i = "{:b 1}", .w = "{:b 1}" },
+        .{ .p = "(conj nil)", .i = "[1]", .w = "[1 nil]" },
+    });
+}
+
 const Path = struct { text: []const u8, index: bool };
 
 /// Every path of f that a program can spell: map keys that are plain atoms and
