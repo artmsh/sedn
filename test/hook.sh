@@ -121,7 +121,7 @@ call "a no-break space is not whitespace" deny '[Ã© 1]\n' Edit '{"old_string":"Ã
 call "an entry moves into the comment after a character" deny '{:k \\a;d\n :b 1}\n' Edit '{"old_string":"d\n :b 1","new_string":"d :b 1\n"}'
 call "the same for a named character" deny '[\\space;d\n 1]\n' Edit '{"old_string":"d\n 1","new_string":"d 1\n"}'
 call "a blank in the string after a character" deny '[\\a"x y"]\n' Edit '{"old_string":"x y","new_string":"x  y"}'
-call "a Write that changes nothing in such a file" allow '[\\a;d\n 1]\n' Write '{"content":"[\\\\a;d\n 1]\n"}'
+call "a Write that changes nothing in such a file" allow '[\\a;d\n 1]\n' Write '{"content":"[\\a;d\n 1]\n"}'
 call "a comment after a character and a blank may change" allow '[\\; ;d\n 1]\n' Edit '{"old_string":";d","new_string":";e"}'
 
 # --- a prefix reads the same with and without a blank after it
