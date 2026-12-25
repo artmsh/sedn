@@ -98,12 +98,17 @@ test "property: a new entry is added after the last one, in its column, and move
             const kept = if (c.kids.len > 0) c.kids[c.kids.len - 1].end else c.open;
             if (!mem.startsWith(u8, out, d.src[0..kept])) return g.no("text before the entry changed: {s}", .{out});
             if (!mem.endsWith(u8, out, d.src[c.close..])) return g.no("text after the entry changed: {s}", .{out});
-            if (c.count() < 2) return;
+            if (c.count() == 0) return;
             const line = lineStart(d.src, c.entry(c.count() - 1).start);
-            if (line.len == 0 or mem.trim(u8, line, " \t").len > 0) return;
             const t = try gen.Tape.build(g.a, out);
-            const at = t.starts[(try gen.Tape.build(g.a, before)).len() - 1];
-            try g.eq("the new entry is not under the last one", line, lineStart(out, at));
+            const new = lineStart(out, t.starts[(try gen.Tape.build(g.a, before)).len() - 1]);
+            if (c.count() > 1) {
+                if (line.len == 0 or mem.trim(u8, line, " \t").len > 0) return;
+                return g.eq("the new entry is not under the last one", line, new);
+            }
+            // One entry right after the bracket: a line below, the new one is in its column.
+            if (mem.trim(u8, d.src[c.open..c.entry(0).start], " ,").len > 0 or mem.trim(u8, new, " \t").len > 0) return;
+            if (try std.unicode.utf8CountCodepoints(line) != new.len) return g.no("not in the column of the first entry: {s}", .{out});
         }
     }.law, 100);
 }
@@ -181,7 +186,9 @@ test "property: a delete of many entries is one delete after another from the la
                 const text = if (p.node.kind == .map) (try g.seg(p.node, i)).? else try g.fmt("{d}", .{i});
                 const one = if (p.node.kind == .map) try g.fmt("(select-entries [{s}])", .{text}) else try g.fmt("(xth {s})", .{text});
                 // In any order: what a path names is found before anything goes.
-                if (g.once(2)) try lens.insertSlice(g.a, 0, one) else try lens.appendSlice(g.a, one);
+                for (0..if (g.once(5)) 2 else 1) |_| {
+                    if (g.once(2)) try lens.insertSlice(g.a, 0, one) else try lens.appendSlice(g.a, one);
+                }
                 try singly.print(g.a, "(delete (*> [{s}] {s}))", .{ p.path, one });
             }
             if (singly.items.len == 0) return error.Discard;
@@ -586,7 +593,9 @@ test "property: text the hook cannot lex is the same only when each byte outside
     try gen.check(@src(), struct {
         fn law(g: *Gen) anyerror!void {
             const d = try g.doc(.{ .coll = true, .depth = 2 }, 1);
-            const x = try damaged(g, d.src);
+            const at = g.below(d.src.len);
+            const junk = g.pick([]const u8, &.{ "\x00", "\x7f", "\xff", "\x0b" });
+            const x = if (g.once(2)) try mem.concat(g.a, u8, &.{ d.src[0..at], junk, d.src[at..] }) else try damaged(g, d.src);
             const y = if (g.once(3)) try damaged(g, x) else try spaced(g, x);
             try g.note("one", x);
             try g.note("other", y);
@@ -737,10 +746,10 @@ test "property: the text an Edit leaves keeps all that old_string did not match"
 /// Bytes: text, damaged text, or none of it text.
 fn bytes(g: *Gen, most: usize) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    // Half of them on one line.
-    const last: usize = if (g.once(2)) 14 else 11;
+    // All of these, those without a line end, or whole characters alone.
+    const last = g.pick(usize, &.{ 14, 11, 4 });
     for (0..g.below(most)) |_| {
-        if (g.once(6)) try out.append(g.a, @intCast(g.below(256))) else try out.appendSlice(g.a, ([_][]const u8{ "a", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x98\x80", " ", "\"", "\\", "\t", "\xf0\x9f", "\xed\xa0\x80", "[", "\xff", "\n", "\r" })[g.below(last)]);
+        if (last > 4 and g.once(6)) try out.append(g.a, @intCast(g.below(256))) else try out.appendSlice(g.a, ([_][]const u8{ "a", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x98\x80", " ", "\"", "\\", "\t", "\xf0\x9f", "\xed\xa0\x80", "[", "\xff", "\n", "\r" })[g.below(last)]);
     }
     return out.items;
 }
