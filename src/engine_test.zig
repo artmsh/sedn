@@ -1068,6 +1068,14 @@ test "conj takes for the same member what the reader takes for a duplicate" {
     try testing.expectEqual(0, bad);
 }
 
+test "a first form is kept apart from a discarded one before it" {
+    try table(&.{
+        .{ .p = "(assoc-in [] 1)", .i = "#_x", .w = "#_x 1\n" },
+        .{ .p = "(assoc-in [:a] 1)", .i = "#_x\n", .w = "#_x\n{:a 1}\n" },
+        .{ .p = "(assoc-in [:a] 1)", .i = "#_[x] ; c", .w = "#_[x] ; c\n{:a 1}\n" },
+    });
+}
+
 const Path = struct { text: []const u8, index: bool };
 
 /// Every path of f that a program can spell: map keys that are plain atoms and
