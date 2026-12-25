@@ -32,6 +32,32 @@ pub fn build(b: *std.Build) void {
     const unit = b.addTest(.{ .root_module = unit_mod });
     test_step.dependOn(&b.addRunArtifact(unit).step);
 
+    // Laws of the code on random input (src/property_gen.zig), in a binary of their own.
+    const sedn = b.createModule(.{
+        .root_source_file = b.path("src/property_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    sedn.addImport("clz_reader", reader);
+    const property_mod = b.createModule(.{
+        .root_source_file = b.path("src/property_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    property_mod.addImport("clz_reader", reader);
+    property_mod.addImport("sedn", sedn);
+    const property = b.addTest(.{ .name = "property", .root_module = property_mod });
+    const property_run = b.addRunArtifact(property);
+    // Named here, or a result cached for another seed would stand for this one.
+    for ([_][]const u8{ "SEDN_PROP_SEED", "SEDN_PROP_ITERATIONS", "SEDN_PROP_STATS" }) |name| {
+        if (b.graph.environ_map.get(name)) |value| property_run.setEnvironmentVariable(name, value);
+    }
+    test_step.dependOn(&property_run.step);
+    const property_step = b.step("property", "Run the property tests alone (part of test, so not in the gate)");
+    property_step.dependOn(&property_run.step);
+
     // End to end: every test/*.sh, with the built binary as its argument. The other files of test/ and
     // the documents are what the scripts read.
     const files = testFiles(b) catch |err| std.process.fatal("cannot list test/: {t}", .{err});
