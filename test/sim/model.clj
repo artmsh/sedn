@@ -249,7 +249,8 @@
       last (last (elements x "last"))
       conj (reduce conj* x args)
       into (reduce conj* x (mapcat #(elements % "into") args))
-      merge (cond (not (or (nil? i) (map? i))) (fail! "merge into something that is not a map")
+      merge (cond (empty? args) x
+                  (not (or (nil? i) (map? i))) (fail! "merge into something that is not a map")
                   (not-every? #(or (nil? %) (map? %)) args) (fail! "merge of something that is not a map")
                   (and (nil? i) (every? nil? args)) nil
                   :else (reduce conj* (if (nil? i) (ordered-map) x) args))

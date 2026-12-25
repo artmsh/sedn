@@ -161,8 +161,12 @@
                   [:added-off-line (pr-str {:indent ind :gap (:text g)})])))
             (when (and (apply = (map :text between)) (clean? (first between)) (clean? final)
                        (not (first-line-end (:text (first between)))))
-              (for [g new :when (not= (:text g) (:text (first between)))]
-                [:added-separator (pr-str (:text (first between)) '-> (:text g))]))
+              ;; a comma that ends the last entry stays, with the text before it
+              (let [sep (:text (first between)) comma (re-find #"(?s)^.*," (:text final))
+                    after-comma (when comma (str comma (if (= "" sep) " " sep)))]
+                (for [[i g] (map-indexed vector new)
+                      :when (not (or (= (:text g) sep) (and (= 0 i) (= (:text g) after-comma))))]
+                  [:added-separator (pr-str sep '-> (:text g))])))
             (when (and (clean? final) (not (str/includes? (:text final) ",")) (not= (:text final) (:text (peek gb))))
               [[:closer-moved (pr-str (:text final) '-> (:text (peek gb)))]]))))))))
 

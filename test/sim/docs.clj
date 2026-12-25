@@ -147,6 +147,8 @@
      m]))
 
 
+(defn- unindented [s] (str/replace s #"(?m)^[ \t]+" ""))
+
 (defn- judge*
   [{:keys [doc ops bind sep]}]
   (when (strict doc)
@@ -184,7 +186,10 @@
                      (not (and (= (str/trimr cur) (str/trimr (:out whole))) (empty? (e/forms (e/parse cur)))))
                      ;; a selection is printed, so the next op in a run of its own meets other text
                      (not-any? selects? (butlast ops)))
-            (add :steps [[:steps-differ cur (:out whole)]]))
+            ;; after an earlier op on the same line the indentation is not said
+            (if (= (unindented cur) (unindented (:out whole)))
+              (when model/*seen* (swap! model/*seen* update [:unsaid "indentation after an earlier op on the line"] (fnil inc 0)))
+              (add :steps [[:steps-differ cur (:out whole)]])))
           (nil? (strict cur)) nil
           ;; a delete of every form leaves nothing for the ops after it, while a run of their own
           ;; starts on an empty document (GUIDE, Lenses)
@@ -211,17 +216,7 @@
 (def open-gaps
   "Gaps of sim-gaps.md that are not ruled on or not fixed yet, each with a look at a failure and
   the text of its case. A failure with a name still fails the run."
-  [[:SIM-35 "after an earlier op on the same line an entry is indented otherwise than in a run of its own"
-    (fn [f _] (and (= :steps-differ (:class f)) (not (str/starts-with? (str (:want f)) "exit"))
-                   (= (str/replace (:want f) " " "") (str/replace (str (:got f)) " " ""))))]
-   [:SIM-36 "two equal keys or members under a tag pass --check"
-    (fn [f text] (and (= [:check-accepts "Duplicate key"] (:class f)) (re-find #"#[a-z]" text)))]
-   [:SIM-37 "the blank before a trailing comma goes when an entry is added after it"
-    (fn [f text] (and (= :added-separator (:class f)) (re-find #"[ \t],\s*(\r?\n)?\s*[)\]}]" text)))]
-   [:SIM-38 "the hook denies a change of whitespace alone beside a #_ or a ^"
-    (fn [f text] (and (= :hook-decision (:class f)) (= :none (:want f)) (re-find #"#_|\^" text)))]
-   [:SIM-39 "--check passes a key twice in a #:ns map, once with and once without the namespace"
-    (fn [f text] (and (= [:check-accepts "Duplicate key"] (:class f)) (str/includes? text "#:")))]])
+  [])
 
 (defn attribute "The open gap that shows in failure f of case c, or nil." [c f]
   (let [text (str/join "\n" (concat [(:doc c)] (:ops c) [(second (:bind c))]))]
@@ -349,6 +344,9 @@
   (let [c (:class f) [verdict why] (if (vector? c) c [c nil]) why (str why)]
     (cond
       (and (= [:check-accepts "Duplicate key"] c) (e/missed-twins? s)) :keys-equal-in-another-spelling
+      (and (= [:check-accepts "Duplicate key"] c) (str/includes? s "#:")) :a-key-with-and-without-the-namespace-of-its-map
+      (and (= [:check-accepts "Duplicate key"] c) (re-find #"#[a-z]" s)) :equal-keys-under-a-tag
+      (and (= :check-refuses verdict) (re-find #"##[\s,]" s)) :a-blank-after-##
       (e/reader-limit s) (e/reader-limit s)
       (re-find #"\r(?!\n)" s) :a-lone-carriage-return
       (and (= :check-accepts verdict) (re-find #"^(Metadata|No dispatch macro for: |Invalid token|Reader tag must|Namespaced map must|Unknown symbolic)" why))

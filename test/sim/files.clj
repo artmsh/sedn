@@ -252,9 +252,9 @@
           {:fails [] :seen {[:disk "not run: no disk image"] 1}}
           (try
             (let [f (str mnt "/f.edn") text (big-text 22000) _ (write! f text)
-                  _ (run dir "dd" "if=/dev/zero" (str "of=" mnt "/fill") "bs=4096")
+                  _ (write! (str mnt "/out") "-") _ (run dir "dd" "if=/dev/zero" (str "of=" mnt "/fill") "bs=4096") ;; the shell can still open out
                   before (names mnt) res (run dir *sedn* "-i" "(assoc-in [:n] 1)" f) left (remove before (names mnt))
-                  out (run dir "sh" "-c" (str "exec \"$0\" '(get-in [])' " f " > " mnt "/out") *sedn*)]
+                  out (run dir "sh" "-c" (str "exec \"$0\" '(get-in [])' " f " >> " mnt "/out") *sedn*)]
               {:seen {[:disk (str "full: -i exit " (:exit res) ", stdout exit " (:exit out))] 1}
                :fails (concat
                        (when-not (and (= 2 (:exit res)) (= text (slurp f)) (empty? left))
