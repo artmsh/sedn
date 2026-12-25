@@ -233,11 +233,10 @@
           (lexemes s))))
 
 (defn spelled
-  "The numbers of s that are not written as decimal integers or floats, by value: {10 0xA}."
+  "The numbers of s that are not written as Clojure prints them, by value: {10 0xA, 11 +11}."
   [s]
   (into {} (for [{:keys [k t]} (lexemes s)
                  :when (and (= :atom k) (re-matches #"[+-]?\d.*" t))
                  :let [v (try (atom-value t) (catch Exception _ nil))]
-                 :when (and (number? v) (or (not (or (instance? Long v) (double? v)))
-                                            (and (instance? Long v) (not (re-matches #"[+-]?(0|[1-9]\d*)" t)))))]
+                 :when (and (number? v) (not (double? v)) (or (not (instance? Long v)) (not= t (str v))))]
              [v t])))

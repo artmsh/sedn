@@ -49,7 +49,7 @@
   "Whether x stands in the text as an integer that is not decimal (0xA, 012). The value alone does
   not tell, so one that an op also worked out is not judged."
   [x]
-  (when (and (instance? Long x) (contains? *spelled* x))
+  (when (and (instance? Long x) (contains? *spelled* x) (not (re-matches #"[+-]?(0|[1-9]\d*)" (*spelled* x))))
     (when (contains? @*made* x) (unsaid! "an integer in two spellings"))
     true))
 
@@ -213,9 +213,12 @@
       :else (rewrap c (like i (sort before i))))))
 
 (defn- str* [x args]
-  (let [plain? #(or (nil? %) (string? %) (keyword? %) (symbol? %) (boolean? %) (char? %)
-                    (and (instance? Long %) (not (odd-integer? %))))]
-    (if (every? plain? (cons x args)) (apply str x args) (unsaid! "str of a collection or an unusual number"))))
+  (let [plain? #(or (nil? %) (string? %) (keyword? %) (symbol? %) (boolean? %) (char? %) (instance? Long %))
+        ;; strings and characters by what they are, the rest as written
+        text (fn [v] (if-let [t (and (instance? Long v) (*spelled* v))]
+                       (if (contains? @*made* v) (unsaid! "an integer in two spellings") t)
+                       (str v)))]
+    (if (every? plain? (cons x args)) (apply str (map text (cons x args))) (unsaid! "str of a collection or an unusual number"))))
 
 (declare write-key remove-at)
 
