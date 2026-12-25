@@ -519,18 +519,28 @@ pub const Kids = union(enum) {
     }
 };
 
-/// Whether the lexer cut the text after atom i in the wrong place. It makes two
-/// tokens of a:b and :http://x.y/z, and one of \a;why and \a"x".
-fn runsOn(d: *const Doc, i: u32) bool {
+/// Whether atom i holds text that clojure.edn reads as the next form: a character
+/// ends at a ; " \ or ^, a number at a #.
+fn overruns(d: *const Doc, i: u32) bool {
+    const s = d.text(i);
+    return switch (d.tags[i]) {
+        .character => s.len > 2 and mem.findAny(u8, s[2..], ";\"\\^") != null,
+        .integer, .float => s[0] != '#' and mem.findScalar(u8, s, '#') != null,
+        else => false,
+    };
+}
+
+/// Whether atom i and the token after it are one atom to clojure.edn, as a:b and
+/// :http://x.y/z are, or nothing it reads, as a@b. It ends an atom where a
+/// character, a string, a bracket or a ^ begins, and so does the lexer.
+fn splits(d: *const Doc, i: u32) bool {
+    if (d.ends[i] != d.starts[i + 1]) return false;
     switch (d.tags[i]) {
-        .character => if (d.ends[i] - d.starts[i] > 2 and mem.findAny(u8, d.text(i)[2..], ";\"\\") != null) return true,
         .symbol, .keyword, .auto_keyword, .integer, .float, .kw_nil, .kw_true, .kw_false, .tagged_literal, .namespaced_map => {},
         else => return false,
     }
-    if (d.ends[i] != d.starts[i + 1]) return false;
     return switch (d.tags[i + 1]) {
-        .symbol, .keyword, .auto_keyword, .integer, .float, .kw_nil, .kw_true, .kw_false, .character => true,
-        // a@b is a symbol in EDN.
+        .symbol, .keyword, .auto_keyword, .integer, .float, .kw_nil, .kw_true, .kw_false => true,
         .deref, .backtick, .unquote, .splice_unquote => true,
         else => false,
     };
@@ -734,7 +744,7 @@ pub const Engine = struct {
         switch (d.tags[i]) {
             .lparen, .lbracket, .lbrace, .hash_set, .hash_fn => return d.pairs[i] + 1,
             .string => return i + 1,
-            .symbol, .keyword, .integer, .float, .kw_nil, .kw_true, .kw_false => if (d.ends[i] != d.starts[i + 1]) return i + 1,
+            .symbol, .keyword, .integer, .float, .kw_nil, .kw_true, .kw_false => if (!splits(d, i) and !overruns(d, i)) return i + 1,
             else => {},
         }
         const end = try d.skip(i, 1);
@@ -742,9 +752,9 @@ pub const Engine = struct {
         while (k < end) switch (d.tags[k]) {
             .lparen, .lbracket, .lbrace, .hash_set, .hash_fn => k = d.pairs[k] + 1,
             else => {
-                if (runsOn(d, k)) {
+                if (splits(d, k) or overruns(d, k)) {
                     var last = k;
-                    while (d.tags[last] != .character and runsOn(d, last)) last += 1;
+                    while (splits(d, last)) last += 1;
                     return self.fail("the reader takes {s} apart wrongly, so sedn cannot work in what holds it", .{try doc_mod.quote(self.a, d.src[d.starts[k]..d.ends[last]])});
                 }
                 k += 1;

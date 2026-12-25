@@ -226,9 +226,11 @@ It does not see edits made from the shell (`sed -i`, a redirect).
 - `--check`, and so the hook, refuses more than 512 levels of nesting. A member or key nested deeper
   cannot be compared with others, so writing one into a set or as a key of a map is an error; one
   that was there is left alone.
-- An op is refused in a collection that holds a token clz-reader misreads: a symbol or keyword with a
-  colon inside (`:http://x.y/z`, `test:jvm`), or a character with a comment, a string or another
-  character right after it (`\a;why`). Elsewhere in the file such text stays as it is.
+- An op is refused in a collection that holds text clz-reader does not divide as Clojure does: a
+  symbol, keyword or tag with a colon inside (`:http://x.y/z`, `test:jvm`), a character with a
+  comment, a string, another character or metadata right after it (`\a;why`, `\a\b`), or a number with
+  a `#` right after it (`1#{2}`). Elsewhere in the file such text stays as it is. Other forms may
+  touch: `a\b`, `1[2]` and `"x"y` are two forms each.
 - A comment ends at a line feed, not at a carriage return alone.
 
 ## How it works
