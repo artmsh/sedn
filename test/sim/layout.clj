@@ -163,7 +163,8 @@
                        (not (first-line-end (:text (first between)))))
               ;; a comma that ends the last entry stays, with the text before it
               (let [sep (:text (first between)) comma (re-find #"(?s)^.*," (:text final))
-                    after-comma (when comma (str comma (if (= "" sep) " " sep)))]
+                    own (re-find #"[^,]*$" sep)
+                    after-comma (when comma (str comma (if (= "" own) " " own)))]
                 (for [[i g] (map-indexed vector new)
                       :when (not (or (= (:text g) sep) (and (= 0 i) (= (:text g) after-comma))))]
                   [:added-separator (pr-str sep '-> (:text g))])))

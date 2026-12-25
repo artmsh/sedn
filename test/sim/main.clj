@@ -114,7 +114,8 @@
   (let [out (atom []) small? #(and (:c %) (:i %) (not (contains? #{:broken :twins} (:at %))))
         chosen (mapcat #(take n (sort-by size %)) (vals (group-by (juxt :class :name) fails)))]
     (pool sedn nil out (filter small? chosen)
-          (fn [f] (let [[c f2] (docs/shrink (:c f) f (:name f) 400)]
+          (fn [f] (let [[c f2] (try (docs/shrink (:c f) f (:name f) 400)
+                                    (catch Throwable t (println "not made smaller:" (str t)) [(:c f) f]))]
                     (swap! out conj (assoc f2 :name (:name f) :c c :i (:i f))))))
     (concat @out (remove small? chosen))))
 

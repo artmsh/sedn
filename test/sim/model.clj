@@ -249,7 +249,8 @@
       last (last (elements x "last"))
       conj (reduce conj* x args)
       into (reduce conj* x (mapcat #(elements % "into") args))
-      merge (cond (empty? args) x
+      ;; nil adds nothing, to whatever is there
+      merge (cond (every? nil? args) x
                   (not (or (nil? i) (map? i))) (fail! "merge into something that is not a map")
                   (not-every? #(or (nil? %) (map? %)) args) (fail! "merge of something that is not a map")
                   (and (nil? i) (every? nil? args)) nil
@@ -505,7 +506,8 @@
     (saw! :op (if ('#{assoc-in update-in dissoc-in get-in view view-single update delete} o) o :call))
     (case o
       assoc-in (do (need 2 args)
-                   (build #(write % (path! (first args)) (constantly (second args)))))
+                   (path! (first args))
+                   (build #(write % (first args) (constantly (second args)))))
       update-in (let [[p f & more] args]
                   (path! p)
                   (when-not (symbol? f) (fail! "a function is missing"))

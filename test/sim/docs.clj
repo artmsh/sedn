@@ -94,7 +94,9 @@
       :else
       (case (:status m)
         :unsaid nil
-        :error (when (not= 2 exit) [[:exit (str "exit 2: " (:why m)) (str "exit " exit ": " out)]])
+        ;; two lenses side by side: the second may replace the map in which the first made two keys one
+        :error (when (and (not= 2 exit) (not (and (= "a key would be in the map twice" (:why m)) (re-find #"\+>|\(both\s" text))))
+                 [[:exit (str "exit 2: " (:why m)) (str "exit " exit ": " out)]])
         :none (when-not (or (and (= 1 exit) (= "" out)) (and (:more? m) (= 2 exit))) [[:exit "exit 1 and no output" (str "exit " exit ": " out err)]])
         :ok (if (not= 0 exit)
               [[:exit (str "exit 0: " (short (:forms m))) (str "exit " exit ": " err)]]
