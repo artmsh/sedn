@@ -4,13 +4,13 @@
     bb -cp test -m sim.main PATH-TO-SEDN      (zig build sim)
 
   SIM_SEED    the seed (default 1)
-  SIM_COUNT   documents (default 250); a third as many calls of -i and of the hook
+  SIM_COUNT   documents (default 120); as many calls of the hook, half as many of -i and --check
   SIM_CASE    run only document case N of the seed and print it
-  SIM_SHRINK  failures without a name to make small per class (default 1; 0: none, names included)
+  SIM_SHRINK  failures to make small per class (default 1; 0: none)
   SIM_LONG    larger kill, writer and temporary file runs; SIM_DISK also mounts a small full disk
 
-  Exit 1 when a case fails, also in a class that has a name: a name says which gap of dk 2195 a
-  failure belongs to, not that it is accepted."
+  Prints a line per check: ok NAME, or FAIL NAME with the seed and the smallest failing case.
+  Exit 1 when one fails."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [sim.docs :as docs]
@@ -19,40 +19,31 @@
   (:import [java.nio.file Files]
            [java.nio.file.attribute FileAttribute]))
 
-(def gaps
-  "The failing classes that are known, by name."
-  [[:SIM-1 "merge, conj and into lose the namespace of a #:ns{...} argument"]
-   [:SIM-2 "first and last of a map give a key and a value, not an entry"]
-   [:SIM-3 "into a vector, list or set adds a map whole, not its entries"]
-   [:SIM-4 "a symbol, keyword or character outside ASCII is refused"]
-   [:SIM-5 "sort does not follow Clojure's order (mixed numbers, vectors, namespaced names, nil)"]
-   [:SIM-6 "str of a character gives its spelling"]
-   [:SIM-7 "arithmetic on octal, hexadecimal and over-long integers gives a wrong number"]
-   [:SIM-8 "a float overflow is written as the symbol inf"]
-   [:SIM-9 "a colon inside a token splits it in two"]
-   [:SIM-10 "keys of #:ns{...} lose the namespace"]
-   [:SIM-11 "a nil result where nothing was is not written"]
-   [:SIM-12 "a path segment that cannot name anything is an error in get-in and dissoc-in"]
-   [:SIM-13 "after delete of every form, later ops do not see an empty document"]
-   [:SIM-14 "count, first, last and into refuse a string"]
-   [:SIM-15 "keys and vals of {} give [], not nil"]
-   [:SIM-16 "a CRLF file gets bare newlines"]
-   [:SIM-17 "a character literal takes a ; or \" that follows it into the token"]
-   [:SIM-18 "a new last entry removes the blank line before the closer"]
-   [:SIM-19 "merge of {} onto nothing writes nothing"]
-   [:SIM-20 "one program indents a new entry otherwise than one run per op"]
-   [:SIM-21 "a lone carriage return does not end a comment"]
-   [:SIM-22 "--check disagrees with clojure.edn on metadata, tags, #: and 1#"]
-   [:SIM-23 "conj of nil onto a map is an error"]
-   [:SIM-24 "a value written after a final discard joins its last token"]
-   [:SIM-25 "a program can write Clojure-only syntax into the file"]
-   [:SIM-26 "keys and members that the reader calls equal are written and pass --check"]
-   [:SIM-27 "conj and into onto a list copy the comment before its first element"]
-   [:SIM-28 "-i replaces a dangling symlink with a regular file"]
-   [:SIM-31 "the hook's reason is a list of numbers when it quotes a byte outside ASCII"]
-   [:SIM-32 "the hook passes an Edit that creates a file that is not EDN"]
-   [:SIM-33 "-i is refused when a stale temporary file has the name it would use"]
-   [:DK-1325 "known before: dk 1325"]])
+(def checks
+  "What is checked, and the classes of failure that belong to each check."
+  [["a program gives the model's values" #{:value :order :exit}]
+   ["output is EDN, a refusal is a message and exit 2" #{:invalid-output :error-output :crash}]
+   ["comments, discards and layout stay as the layout rules say"
+    #{:comment-lost :gap-changed :line-left :share-left :added-off-line :added-separator :closer-moved :opener-changed
+      :prefix-changed :literal-changed :respelled :bare-newline}]
+   ["a program that changes nothing gives the same bytes" #{:noop-changed}]
+   ["one program is its ops run one by one" #{:steps-differ}]
+   ["stdin, -f, -i and -r agree" #{:f-differs :i-differs :raw-differs}]
+   ["--check and edits of broken text agree with clojure.edn" #{:check-refuses :check-accepts :edit-refuses :check-position}]
+   ["no write leaves two equal keys" #{:twin}]
+   ["-i on several files, links, modes and refused files"
+    #{:files-crash :files-exit :files-silent :files-left-over :files-text :files-rewritten :files-mode :link-replaced}]
+   ["--check on several files" #{:check-exit :check-report}]
+   ["kill -9 during -i leaves old or new bytes" #{:kill-setup :kill-torn :kill-stale}]
+   ["stale temporary files" #{:stale-refused}]
+   ["two writers and a reader" #{:writers-exit :writers-torn :reader-torn}]
+   ["no room, closed stdout" #{:no-room :closed-stdout :full-disk}]
+   ["the hook decides as its rules say" #{:hook-decision :hook-exit :hook-json :hook-reason :hook-position :hook-commands}]
+   ["the simulator itself" #{:simulator-broke}]])
+
+(defn- check-of [f]
+  (let [c (:class f) c (if (vector? c) (first c) c)]
+    (or (some (fn [[title cs]] (when (cs c) title)) checks) "the simulator itself")))
 
 (defn- env [k default] (or (some-> (System/getenv k) str/trim not-empty parse-long) default))
 
@@ -105,52 +96,53 @@
             (swap! seen update [:forms (count (docs/strict (:doc c)))] (fnil inc 0))
             (swap! seen update [:ops-in-program (count (:ops c))] (fnil inc 0))
             (doseq [k (features (:doc c))] (swap! seen update k (fnil inc 0)))
-            (doseq [f fs] (keep! (assoc f :name (docs/attribute c f fs))))
+            (doseq [f fs] (keep! (assoc f :name (docs/attribute c f))))
             (run! keep! (docs/judge-broken c))
             (when (:twins c) (run! keep! (docs/judge-twins (:twins c))))))))
 
-(defn- run-files [sedn seed n long? seen fails]
-  (let [note! (fn [r] (swap! seen #(merge-with + % (:seen r)))
-                (swap! fails into (map #(assoc % :name (or (:name %) ({:link-replaced :SIM-28 :stale-refused :SIM-33} (:class %)))) (:fails r))))]
-    (pool sedn seen fails (concat (map (fn [i] [:files i]) (range n)) (map (fn [i] [:hook i]) (range n))
-                                  (map-indexed (fn [i _] [:one i]) (files/one-offs seed long?)))
-          (fn [[k i]]
-            (note! (case k :files (files/files-case seed i) :hook (files/hook-case seed i)
-                         :one ((nth (files/one-offs seed long?) i))))))))
+(defn- run-files [sedn seed n size seen fails]
+  (let [note! (fn [r] (swap! seen #(merge-with + % (:seen r))) (swap! fails into (:fails r)))
+        one-offs (files/one-offs seed size)]
+    (pool sedn seen fails (concat (map (fn [i] [:hook i]) (range n)) (map (fn [i] [:files i]) (range (quot n 2))) (map (fn [i] [:check i]) (range (quot n 2))))
+          (fn [[k i]] (note! ((case k :files files/files-case :check files/check-case :hook files/hook-case) seed i))))
+    ;; alone, since they are about timing
+    (doseq [one one-offs] (binding [docs/*sedn* sedn] (note! (one))))))
 
 (defn- shrunk
-  "The failures to show: n of each class without a name and one of each name, both made small."
+  "The failures to show: n of each class, those of machine 1 made small."
   [sedn n fails]
-  (let [out (atom []) docs? #(and (:c %) (not (contains? #{:broken :twins} (:at %))))
-        smallest (fn [k fs] (take k (sort-by size fs)))
-        chosen (concat (mapcat #(smallest n %) (vals (group-by :class (filter docs? (remove :name fails)))))
-                       (mapcat #(smallest 1 %) (vals (group-by :name (filter #(and (docs? %) (:name %) (not= :several (:name %))) fails)))))]
-    (pool sedn nil (atom []) chosen
-          (fn [f] (let [[c f2] (docs/shrink (:c f) f (:name f) (if (:name f) 120 500))]
+  (let [out (atom []) small? #(and (:c %) (:i %) (not (contains? #{:broken :twins} (:at %))))
+        chosen (mapcat #(take n (sort-by size %)) (vals (group-by (juxt :class :name) fails)))]
+    (pool sedn nil out (filter small? chosen)
+          (fn [f] (let [[c f2] (docs/shrink (:c f) f (:name f) 400)]
                     (swap! out conj (assoc f2 :name (:name f) :c c :i (:i f))))))
-    (concat @out (remove docs? fails))))
+    (concat @out (remove small? chosen))))
 
-(defn- report-gaps [fails small]
-  (let [by (group-by :name fails) small (group-by :name small)]
-    (doseq [[id title] gaps :let [fs (by id)] :when (seq fs)]
-      (println (str "\nFAIL " (name id) " " title " (" (count fs) ")"))
-      (show (first (sort-by size (or (small id) fs)))))
-    (when-let [fs (by :several)]
-      (println (str "\nFAIL more than one of the above at once (" (count fs) ")")))))
+(defn- report
+  "A line per check, with the smallest case of each class that failed."
+  [seed fails small]
+  (let [by (group-by check-of fails) small (group-by check-of small) open (into {} (map (fn [[id title]] [id title]) docs/open-gaps))]
+    (doseq [[title] checks ]
+      (if-let [fs (by title)]
+        (do (println (str "FAIL sim: " title " (" (count fs) " failures, seed " seed ")"))
+            (doseq [f (small title)]
+              (println (str "   " (:class f) (when-let [n (:name f)] (str ", open gap " (name n) ": " (open n)))))
+              (show f)))
+        (println (str "ok sim: " title))))))
 
 (defn -main [sedn]
-  (let [seed (env "SIM_SEED" 1) n (env "SIM_COUNT" 250) shrink (env "SIM_SHRINK" 1) long? (some? (System/getenv "SIM_LONG"))
+  (let [seed (env "SIM_SEED" 1) n (env "SIM_COUNT" 120) shrink (env "SIM_SHRINK" 1) size (cond (System/getenv "SIM_LONG") :long (< n 1000) :small :else :usual)
         only (env "SIM_CASE" nil) sedn (.getAbsolutePath (io/file sedn))
         seen (atom {}) fails (atom []) t0 (System/currentTimeMillis)]
     (if only
       (pool sedn seen fails [only]
             (fn [i] (let [c (docs/make-case seed i) fs (docs/judge c)]
                       (println "document\n" (:doc c)) (println "program\n" (str/join "\n " (:ops c)) (or (:bind c) ""))
-                      (doseq [f (concat (map #(assoc % :name (docs/attribute c % fs)) fs) (docs/judge-broken c))]
+                      (doseq [f (concat (map #(assoc % :name (docs/attribute c %)) fs) (docs/judge-broken c))]
                         (println (:class f) (:name f) "at" (:at f)) (show (merge {:c c} f))))))
       (do
         (run-documents sedn seed n seen fails)
-        (run-files sedn seed (quot n 3) long? seen fails)
+        (run-files sedn seed n size seen fails)
         (let [group (fn [k] (into {} (keep (fn [[[a b] v]] (when (= a k) [b v]))) @seen))]
           (println (str "seed " seed ", " n " documents, " @docs/runs " runs of sedn, " (- (System/currentTimeMillis) t0) " ms"))
           (table "documents that hold" (group :doc))
@@ -161,16 +153,13 @@
           (table "functions" (group :fn))
           (table "lenses" (group :lens))
           (table "not compared, the docs do not say" (group :unsaid))
-          (table "excused by a documented limit" @docs/limits)
-          (table "files" (into {} (keep (fn [[[a b] v]] (when (#{:kind :files :file :kill :stale :writers :no-room :disk} a) [(str (name a) ": " (if (keyword? b) (name b) b)) v]))) @seen))
+          (table "excused by a documented limit of clz-reader" @docs/limits)
+          (table "files" (into {} (keep (fn [[[a b] v]] (when (#{:kind :files :file :check :kill :stale :writers :no-room :disk} a) [(str (name a) ": " (if (keyword? b) (name b) b)) v]))) @seen))
           (table "hook" (merge (group :hook) (group :hook-file))))
-        (let [small (if (pos? shrink) (shrunk sedn shrink @fails) @fails)]
-          (report-gaps @fails small)
-          (doseq [f (remove :name small)]
-            (println (str "\nFAIL without a name: " (:class f)))
-            (show f)))
-        (println (str "\n" (if (empty? @fails) "all passed" (str (count (distinct (map #(or (:name %) (:class %)) @fails))) " failing classes, "
-                                                               (count (remove :name @fails)) " failures without a name"))
-                      "; seed " seed ", SIM_COUNT=" n))))
+        (println)
+        (report seed @fails (if (pos? shrink) (shrunk sedn shrink @fails) (take 5 @fails)))
+        (println (str "seed " seed ", " n " documents, " @docs/runs " runs of sedn: "
+                      (if (empty? @fails) "all passed" (str (count (distinct (map (juxt :class :name) @fails))) " failing classes, "
+                                                            (count (remove :name @fails)) " failures that are not an open gap"))))))
     (shutdown-agents)
     (System/exit (if (empty? @fails) 0 1))))

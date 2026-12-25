@@ -4,16 +4,13 @@
   The functions are Clojure's own and the lenses are written from traversy's README and docstrings.
   Three outcomes: a result; an error (sedn exits 2 and changes nothing); or 'unsaid', where the
   documentation promises nothing about the value. An unsaid case is still run and checked for
-  valid output, but its value is not compared. sim.docs counts them by reason.
-
-  *quirks* holds the ids of known gaps whose present behaviour the model should imitate. It is
-  empty when a case is judged. sim.docs binds it afterwards, only to put a name on a failure."
+  valid output, but its value is not compared. sim.docs counts them by reason."
   (:require [flatland.ordered.map :refer [ordered-map]]
             [flatland.ordered.set :refer [ordered-set]]
             [sim.edn :refer [canon]]))
 
-(def ^:dynamic *quirks* #{})
-(defn quirk? [id] (contains? *quirks* id))
+(def ^:dynamic *spelled* "sim.edn/spelled of the document and the program." {})
+(def ^:dynamic *made* "The integers that ops have worked out; an atom." nil)
 
 (def ^:dynamic *seen* "Counts what the ops met; an atom, or nil." nil)
 (defn- saw! [& k] (when *seen* (swap! *seen* update (vec k) (fnil inc 0))))
@@ -43,12 +40,25 @@
 (defn- key-of "The key of m that is written as k, in a vector, or nil." [m k]
   (first (keep (fn [x] (when (same? x k) [x])) (keys m))))
 
-(declare short-key)
-
 (defn- holds? "The selector {:k v}: el is a map holding those entries." [el sel]
-  (let [m (inner el) sel (if (quirk? :DK-1325) (into {} (map (fn [[k v]] [(short-key sel k) v])) (inner sel)) sel)]
+  (let [m (inner el)]
     (and (map? m)
          (every? (fn [[k v]] (when-let [[k'] (key-of m k)] (same? (get m k') v))) (inner sel)))))
+
+(defn- odd-integer?
+  "Whether x stands in the text as an integer that is not decimal (0xA, 012). The value alone does
+  not tell, so one that an op also worked out is not judged."
+  [x]
+  (when (and (instance? Long x) (contains? *spelled* x))
+    (when (contains? @*made* x) (unsaid! "an integer in two spellings"))
+    true))
+
+(defn- put-key
+  "m with v at k. A key that reads the same as one written otherwise is refused."
+  [m k v]
+  (if-let [[k'] (key-of m k)]
+    (assoc m k' v)
+    (if (contains? m k) (fail! "a key that is there in another spelling") (assoc m k v))))
 
 ;; --- paths
 
@@ -69,7 +79,7 @@
       all? (vec (range (count c)))
       sel? (vec (where #(holds? % seg)))
       (set? c) (or (not-empty (vec (where #(same? % seg)))) :missing)
-      (int? seg) (if-let [i (at-index c seg)] [i] :missing)
+      (and (int? seg) (not (odd-integer? seg))) (if-let [i (at-index c seg)] [i] :missing)
       :else :not-an-index)))
 
 (defn- child [v step] (let [c (inner v)] (if (map? c) (get c step) (nth (seq c) step))))
@@ -88,7 +98,7 @@
      [v]
      (let [ss (steps v (first path))]
        (saw! :path (if (vector? ss) (if (seq ss) :hit :hit-none) ss))
-       (when (and op? (= :not-an-index ss) (quirk? :SIM-12)) (fail! "not an index"))
+       (when (and op? (= :not-an-index ss)) (fail! "not an index"))
        (if (vector? ss) (doall (mapcat #(select (child v %) (rest path) op?) ss)) [])))))
 
 (defn- fan? [v seg]
@@ -112,21 +122,20 @@
         (= :not-an-index ss) (fail! "not an index")
         (= :nothing ss) (if (= '* seg) (if (nil? v) ::none v)
                             (let [x (fresh)] (if (= ::none x) ::none (ordered-map seg x))))
-        (map? c) (add #(assoc c seg %))
+        (map? c) (add #(put-key c seg %))
         (set? c) (fail! "not in the set")
         (= seg (count c)) (add #(like c (concat c [%])))
         :else (fail! "index out of range")))))
 
 (defn- through-member!
   "dissoc-in inside a set member that the path names: update-in refuses to change one, and no
-  page says what dissoc-in does when there is something to remove."
+  page says what dissoc-in does."
   [v path]
   (when (< 1 (count path))
     (let [ss (steps v (first path))]
       (when (vector? ss)
         (when (and (set? (inner v)) (not (fan? v (first path))))
-          (when (quirk? :SIM-12) (fail! "a set member cannot be changed in place"))
-          (when (seq (mapcat #(select (child v %) (rest path)) ss)) (unsaid! "dissoc-in inside a set member")))
+          (unsaid! "dissoc-in inside a set member"))
         (run! #(through-member! (child v %) (rest path)) ss)))))
 
 (defn- edit-existing
@@ -141,33 +150,19 @@
 ;; --- functions
 
 (defn- num! [x]
-  ;; README: arithmetic is on decimal integers that fit 64 bits, and floats.
-  (cond (instance? Long x) x
-        (double? x) (if (or (Double/isNaN x) (Double/isInfinite x)) (unsaid! "arithmetic on NaN or Inf") x)
-        (number? x) (fail! "arithmetic takes 64-bit integers and floats")
+  (cond (odd-integer? x) (fail! "arithmetic takes decimal integers")
+        (instance? Long x) x
+        (and (double? x) (not (Double/isNaN x)) (not (Double/isInfinite x))) x
+        (number? x) (fail! "arithmetic takes 64-bit integers and finite floats")
         :else (fail! "not a number")))
 
 (defn- arith [f x args]
-  (when (empty? args) (unsaid! "+ - * without an argument"))
+  (when (empty? args) (fail! "+ - * take a number"))
   (let [r (try (reduce f (num! x) (map num! args))
                (catch ArithmeticException _ (fail! "integer overflow")))]
-    (if (and (double? r) (Double/isInfinite r) (quirk? :SIM-8)) (if (pos? r) 'inf '-inf) r)))
-
-(defn- short-key
-  "Known gaps SIM-1 and SIM-10: a key of #:n{...} taken as it is spelled, without its namespace."
-  [m k]
-  (let [n (:sim/ns (meta m))]
-    (cond (or (nil? n) (not (or (keyword? k) (symbol? k)))) k
-          (nil? (namespace k)) (if (keyword? k) (keyword "_" (name k)) (symbol "_" (name k)))
-          (not= n (namespace k)) k
-          (keyword? k) (keyword (name k))
-          :else (symbol (name k)))))
-
-(defn- raw-key "Known gap SIM-1: the key k of map x as it lands in map m." [m x k]
-  (let [r (short-key x k)]
-    (if (and (:sim/ns (meta m)) (or (keyword? r) (symbol? r)) (= "_" (namespace r)))
-      (if (keyword? r) (keyword (name r)) (symbol (name r)))
-      r)))
+    (cond (instance? Long r) (do (swap! *made* conj r) r)
+          (Double/isInfinite r) (fail! "a result that is not finite")
+          :else r)))
 
 (defn- entry? [x] (and (vector? x) (= 2 (count x))))
 
@@ -175,9 +170,9 @@
   (let [i (inner c)]
     (cond
       (nil? i) (with-meta [x] nil)
-      (map? i) (cond (map? x) (rewrap c (reduce (fn [m [k v]] (assoc m (if (quirk? :SIM-1) (raw-key i x k) k) v)) i x))
-                     (entry? x) (rewrap c (assoc i (first x) (second x)))
-                     (nil? x) (if (quirk? :SIM-23) (fail! "conj of nil onto a map") c)
+      (map? i) (cond (map? x) (rewrap c (reduce (fn [m [k v]] (put-key m k v)) i x))
+                     (entry? x) (rewrap c (put-key i (first x) (second x)))
+                     (nil? x) c
                      (tagged-literal? x) (unsaid! "conj of a tagged value onto a map")
                      :else (fail! "conj onto a map takes a map or a pair"))
       (coll? i) (rewrap c (conj i x))
@@ -185,44 +180,49 @@
 
 (defn- elements [x what]
   (let [i (inner x)]
-    (when (and (string? i) (quirk? :SIM-14)) (fail! what " of a string"))
     (cond (nil? i) []
           (map? i) (map (fn [[k v]] [k v]) i)
-          (or (coll? i) (string? i)) (seq i)
+          (coll? i) (seq i)
           :else (fail! what " takes a collection"))))
 
-(defn- clojure-only-order?
-  "Known gap SIM-5: whether Clojure's order of xs is one of those sedn does not follow."
-  [xs]
-  (some #(or (nil? %) (vector? %) (and (number? %) (not (instance? Long %)))
-             (and (or (keyword? %) (symbol? %)) (namespace %))) xs))
+(defn- plain-number? [x]
+  (or (and (instance? Long x) (not (odd-integer? x)))
+      (and (double? x) (not (Double/isNaN x)) (not (Double/isInfinite x)))))
+
+(defn- before
+  "The order of sort: decimal integers and finite floats by value, then the rest by their text,
+  strings among themselves by their characters."
+  [a b]
+  (let [na (plain-number? a) nb (plain-number? b) text #(get *spelled* % (pr-str %))]
+    (cond (and na nb) (let [c (compare a b)]
+                        (when (and (zero? c) (not= a b)) (unsaid! "sort of an integer and a float of one value"))
+                        c)
+          na -1 nb 1
+          (and (string? a) (string? b)) (compare a b)
+          :else (compare (text a) (text b)))))
 
 (defn- sort* [c]
-  (let [i (inner c)
-        any-tagged (some tagged-literal? (if (map? i) (keys i) (when (coll? i) i)))]
+  (let [i (inner c) ks (if (map? i) (keys i) (when (coll? i) i))]
     (cond
       (nil? i) (unsaid! "sort of nil")
       (not (coll? i)) (fail! "cannot sort")
-      (and (quirk? :SIM-5) (clojure-only-order? (if (map? i) (keys i) i))) (unsaid! "SIM-5")
-      any-tagged (unsaid! "sort of values Clojure does not compare")
-      :else (let [sorted (try (if (map? i) (sort-by key i) (sort i))
-                              (catch ClassCastException _ (unsaid! "sort of values Clojure does not compare"))
-                              (catch Exception _ (unsaid! "sort of values Clojure does not compare")))]
-              (rewrap c (if (map? i)
-                          (with-meta (into (ordered-map) (map (fn [[k v]] [k v])) sorted) (meta i))
-                          (like i sorted)))))))
+      ;; the text of a collection has a layout, and that of a tagged value has too
+      (some #(or (coll? %) (tagged-literal? %)) ks) (unsaid! "sort of collections or tagged values")
+      (and (map? i) (:sim/ns (meta i))) (unsaid! "sort of a #:ns map")
+      (map? i) (rewrap c (with-meta (into (ordered-map) (map (fn [[k v]] [k v])) (sort-by key before i)) (meta i)))
+      :else (rewrap c (like i (sort before i))))))
 
 (defn- str* [x args]
-  (let [plain? #(or (nil? %) (string? %) (keyword? %) (symbol? %) (boolean? %) (instance? Long %) (char? %))
-        spelled #(if (and (char? %) (quirk? :SIM-6)) (pr-str %) %)]
-    (if (every? plain? (cons x args)) (apply str (map spelled (cons x args))) (unsaid! "str of a collection or an unusual number"))))
+  (let [plain? #(or (nil? %) (string? %) (keyword? %) (symbol? %) (boolean? %) (char? %)
+                    (and (instance? Long %) (not (odd-integer? %))))]
+    (if (every? plain? (cons x args)) (apply str x args) (unsaid! "str of a collection or an unusual number"))))
 
-(defn- seq-of
-  "keys and vals: a sequence, written as a vector. That it is a vector no page says."
-  [xs]
-  (if (or (seq xs) (quirk? :SIM-15)) (vec xs) nil))
+(declare write-key remove-at)
 
-(declare write-key)
+(defn- index-only
+  "In the arguments of a function * and {:k v} are no selectors, so in a vector they name nothing."
+  [k ss]
+  (if (int? k) ss :not-an-index))
 
 (defn- call [f x args]
   (saw! :fn f)
@@ -238,21 +238,17 @@
       * (arith * x args)
       not (not x)
       str (str* x args)
-      count (cond (string? i) (if (quirk? :SIM-14) (fail! "count of a string") (long (count i)))
-                  (or (nil? i) (coll? i)) (long (count i)) :else (fail! "cannot count"))
+      count (if (or (nil? i) (coll? i)) (let [n (long (count i))] (swap! *made* conj n) n) (fail! "cannot count"))
       sort (sort* x)
-      keys (cond (nil? i) nil (map? i) (seq-of (if (quirk? :SIM-10) (map #(short-key i %) (keys i)) (keys i)))
-                 :else (fail! "keys takes a map"))
-      vals (cond (nil? i) nil (map? i) (seq-of (vals i)) :else (fail! "vals takes a map"))
-      first (if (and (map? i) (quirk? :SIM-2))
-              (some->> (first (keys i)) (short-key i))
-              (first (elements x "first")))
-      last (if (and (map? i) (quirk? :SIM-2)) (last (vals i)) (last (elements x "last")))
+      keys (cond (nil? i) nil (map? i) (vec (keys i)) :else (fail! "keys takes a map"))
+      vals (cond (nil? i) nil (map? i) (vec (vals i)) :else (fail! "vals takes a map"))
+      first (first (elements x "first"))
+      last (last (elements x "last"))
       conj (reduce conj* x args)
-      into (reduce conj* x (mapcat #(if (and (map? (inner %)) (or (quirk? :SIM-3) (map? i))) [%] (elements % "into")) args))
-      merge (cond (not (or (nil? i) (map? i))) (unsaid! "merge into something that is not a map")
-                  (not-every? #(or (nil? %) (map? %)) args) (unsaid! "merge of something that is not a map")
-                  (and (nil? i) (or (every? nil? args) (and (quirk? :SIM-19) (every? empty? args)))) nil
+      into (reduce conj* x (mapcat #(elements % "into") args))
+      merge (cond (not (or (nil? i) (map? i))) (fail! "merge into something that is not a map")
+                  (not-every? #(or (nil? %) (map? %)) args) (fail! "merge of something that is not a map")
+                  (and (nil? i) (every? nil? args)) nil
                   :else (reduce conj* (if (nil? i) (ordered-map) x) args))
       assoc (do (when (or (empty? args) (odd? (count args))) (fail! "assoc takes key value pairs"))
                 (reduce (fn [c [k v]]
@@ -261,7 +257,12 @@
                         x (partition 2 args)))
       dissoc (cond (or (nil? i) (empty? args)) x
                    (map? i) (rewrap x (reduce (fn [m k] (if-let [[k'] (key-of m k)] (dissoc m k') m)) i args))
-                   :else (unsaid! "dissoc from something that is not a map"))
+                   (sequential? i) (reduce (fn [c k]
+                                             (let [ss (steps c k)]
+                                               (when (= :not-an-index (index-only k ss)) (fail! "not an index"))
+                                               (if (vector? ss) (remove-at c [[[:nth (first ss)]]]) c)))
+                                           x args)
+                   :else (unsaid! "dissoc from a set or a scalar"))
       (fail! "no function " f))))
 
 (defn- write-key
@@ -269,8 +270,8 @@
   [c k v]
   (let [i (inner c)]
     (if (or (nil? i) (map? i))
-      (if (nil? i) (ordered-map k v) (rewrap c (assoc i (if-let [[k'] (key-of i k)] k' k) v)))
-      (write c [k] (constantly v)))))
+      (if (nil? i) (ordered-map k v) (rewrap c (put-key i k v)))
+      (if (int? k) (write c [k] (constantly v)) (fail! "not an index")))))
 
 ;; --- predicates
 
@@ -480,7 +481,8 @@
         each-form (fn [f] (assoc state :forms (vec (mapcat f forms))))
         ;; an empty document is nothing to look into, and something to build in
         build (fn [f] (cond
-                        (and (empty? forms) (:deleted? state) (quirk? :SIM-13)) state
+                        ;; the ops after a delete do not see the forms it removed
+                        (and (empty? forms) (:deleted? state)) state
                         (empty? forms)
                         (assoc state :forms (let [v (f nil)] (if (or (= ::none v) (and (nil? v) (not= 'assoc-in o))) [] [v])))
                         :else (each-form (fn [v] (let [r (f v)] [(if (= ::none r) v r)])))))
@@ -495,7 +497,7 @@
                   (when-not (symbol? f) (fail! "a function is missing"))
                   (when (= 'put f) (fail! "put is for lenses"))
                   (build #(write % p (fn [x] (let [r (call f x more)]
-                                               (if (and (nil? x) (nil? r) (seq p) (quirk? :SIM-11)) ::none r))))))
+                                               (if (and (nil? x) (nil? r)) ::none r))))))
       dissoc-in (do (need 1 args)
                     (when (empty? (path! (first args))) (fail! "dissoc-in takes a path that names something"))
                     (each-form (fn [v]
@@ -507,7 +509,7 @@
       view-single (do (need 1 args)
                       (let [l (lens (first args))]
                         (when (empty? forms) (unsaid! "view-single of an empty document"))
-                        (chosen (fn [v] (let [fs ((:view l) v)]
+                        (chosen (fn [v] (let [fs (doall ((:view l) v))]
                                           (if (= 1 (count fs)) fs (fail! "expected exactly one focus")))))))
       update (let [l (lens (first args)) [f more] (lens-fn (rest args))]
                (when (and (= 'put f) (not= 1 (count more))) (fail! "put takes one value"))
@@ -516,7 +518,7 @@
                  (let [l (lens (first args))]
                    (assoc (each-form (fn [v] (let [r (remove-at v (map first ((:locs l) v)))]
                                                (if (= ::gone r) [] [r]))))
-                          :deleted? true)))
+                          :deleted? (boolean (or (:deleted? state) (seq forms))))))
       (build #(call o % args)))))
 
 (defn run
@@ -524,11 +526,12 @@
   (exit 1), {:status :error :why s} or {:status :unsaid :why s}."
   [forms ops]
   (try
-    (loop [state {:forms (vec forms)} ops ops]
+    (binding [*made* (atom #{})]
+     (loop [state {:forms (vec forms)} ops ops]
       (cond (:none? state) {:status :none :more? (boolean (seq ops))}
             (seq ops) (recur (step state (first ops)) (rest ops))
             (and (:selected? state) (empty? (:forms state))) {:status :unsaid :why "a selection that later ops empty"}
-            :else (assoc state :status :ok)))
+            :else (assoc state :status :ok))))
     (catch clojure.lang.ExceptionInfo e
       (if-let [k (:model (ex-data e))]
         {:status k :why (ex-message e)}

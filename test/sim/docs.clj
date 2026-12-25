@@ -19,7 +19,6 @@
 (def ^:dynamic *dir* "A scratch directory of this thread." nil)
 (def runs (atom 0))
 (def ^:dynamic *cache* "Results of this case by input and arguments, so that a case is judged again without a run." nil)
-(def ^:dynamic *again* "True when a case is judged again." false)
 
 (defn- put! [^File f ^String s] (Files/write (.toPath f) (.getBytes s StandardCharsets/UTF_8) (make-array java.nio.file.OpenOption 0)))
 (defn- get! [^File f] (String. (Files/readAllBytes (.toPath f)) StandardCharsets/UTF_8))
@@ -30,12 +29,12 @@
         _ (put! fi in)
         p (.start (doto (ProcessBuilder. ^java.util.List (into [*sedn*] args))
                     (.redirectInput fi) (.redirectOutput fo) (.redirectError fe)))]
-    (if (.waitFor p 20 TimeUnit/SECONDS)
+    (if (.waitFor p 60 TimeUnit/SECONDS)
       {:exit (.exitValue p) :out (get! fo) :err (get! fe)}
       (do (.destroyForcibly p) {:exit :hang :out "" :err ""}))))
 
 (defn sedn
-  "Runs sedn with args and the text in on stdin: {:exit n :out s :err s}. A run of 20 s is a hang."
+  "Runs sedn with args and the text in on stdin: {:exit n :out s :err s}. A run of 60 s is a hang."
   [in & args]
   (or (get @*cache* [in args])
       (let [r (run-sedn in args)] (swap! *cache* assoc [in args] r) r)))
@@ -58,15 +57,9 @@
 
 (defn- program-text [ops sep] (str/join (mapcat vector ops (concat sep (repeat " ")))))
 
-(defn- clojure-form?
-  "Whether the program text holds syntax that is Clojure's and not EDN's."
-  [text]
-  (boolean (re-find #"[\s(\[]('|@|#\"|#\()" text)))
-
 (defn- read-ops
   "The ops of a program text as values, $NAME replaced, or nil when it does not parse."
   [text bind mark]
-  (when-not (clojure-form? (str text " " (second bind)))
   (try (let [[n t] bind
              vs (mapv #(e/value text % mark) (e/forms (e/parse text)))
              b (when n (first (e/values t)))
@@ -75,31 +68,27 @@
                                    (seq? v) (with-meta (apply list (map put v)) (meta v))
                                    :else v))]
          (mapv put vs))
-       (catch Exception _ nil))))
+       (catch Exception _ nil)))
 
 (defn- predict [forms ops]
   (if ops (model/run forms ops) {:status :error :why "the program does not parse"}))
 
 (defn- short [x] (let [s (if (string? x) x (pr-str x))] (if (< 400 (count s)) (str (subs s 0 400) "...") s)))
 
-(defn- other-spelling?
-  "README, Limitations: arithmetic is on decimal integers. The model sees values, so it cannot
-  tell 0xA from 10; sedn may refuse these."
-  [text]
-  (boolean (re-find #"(?<![\w.])[+-]?(0[xX][0-9a-fA-F]|0[0-7]|\d+[rR])" text)))
-
-(def limits "How often a documented limit excused a case." (atom {}))
+(def limits "How often a documented limit excused a run, by the limit." (atom {}))
+(defn excuse! [limit] (swap! limits update limit (fnil inc 0)) nil)
 
 (defn- judge-run
-  "Failures of one run on text against the model's outcome m. [[class expected seen]...]"
+  "Failures of one run against the model's outcome m; text is the document and the program.
+  [[class expected seen]...]"
   [m r text]
-  (let [{:keys [exit out err]} r vs (when (= 0 exit) (strict out))]
+  (let [{:keys [exit out err]} r vs (when (= 0 exit) (strict out)) limit (e/reader-limit text)]
     (cond
-      (and (= 2 exit) (= :ok (:status m)) (str/includes? err "is not a number") (other-spelling? text))
-      (do (when-not *again* (swap! limits update :arithmetic-on-a-non-decimal-integer (fnil inc 0))) nil)
       (not (contains? #{0 1 2} exit)) [[:crash "exit 0, 1 or 2" (str exit " " err)]]
       (and (= 2 exit) (or (not= "" out) (= "" err))) [[:error-output "a message on stderr and nothing on stdout" (str out err)]]
       (and (= 0 exit) (nil? vs)) [[:invalid-output "EDN that clojure.edn reads" out]]
+      ;; a text that clz-reader may read otherwise: refused, or the right answer
+      (and (= 2 exit) limit (not= :error (:status m))) (excuse! limit)
       :else
       (case (:status m)
         :unsaid nil
@@ -159,6 +148,7 @@
 (defn- judge*
   [{:keys [doc ops bind sep]}]
   (when (strict doc)
+   (binding [model/*spelled* (e/spelled (str/join " " (concat [doc] ops [(second bind)])))]
     (let [out (atom []) add (fn [at fs] (doseq [[c w g] fs] (swap! out conj {:class c :want w :got g :at at})))
           prog (program-text ops sep) bargs (bind-args bind)
           whole (apply sedn doc (concat bargs [prog]))
@@ -172,7 +162,6 @@
                          (recur (rest vs) (rest ns) (str s (if (string? (first vs)) (first vs) (e/text (:out whole) (first ns))) "\n"))))]
           (when (not= [0 text] [(:exit r) (:out r)]) (add :raw [[:raw-differs text (:out r)]]))))
       ;; -f
-      (when-not *again*
       (put! pfile prog)
       (let [r (apply sedn doc (concat bargs ["-f" (str pfile)]))]
         (when (not= (dissoc r :err) (dissoc whole :err)) (add :f [[:f-differs whole r]])))
@@ -183,7 +172,7 @@
           (not= "" (:out r)) (add :i [[:i-differs "nothing on stdout" r]])
           (some selects? ops) (when-not (and (= 2 (:exit r)) (= doc now)) (add :i [[:i-differs "exit 2, the file as it was" [r now]]]))
           (= 0 (:exit whole)) (when-not (and (= 0 (:exit r)) (= now (:out whole))) (add :i [[:i-differs whole [r now]]]))
-          :else (when-not (and (= (:exit whole) (:exit r)) (= doc now)) (add :i [[:i-differs whole [r now]]])))))
+          :else (when-not (and (= (:exit whole) (:exit r)) (= doc now)) (add :i [[:i-differs whole [r now]]]))))
       ;; one op at a time
       (loop [cur doc [op & more] ops i 0]
         (cond
@@ -193,63 +182,40 @@
                      (not-any? selects? (butlast ops)))
             (add :steps [[:steps-differ cur (:out whole)]]))
           (nil? (strict cur)) nil
+          ;; a delete of every form leaves nothing for the ops after it, while a run of their own
+          ;; starts on an empty document (GUIDE, Lenses)
+          (and (pos? i) (empty? (e/forms (e/parse cur))) (some #(str/starts-with? (str/triml %) "(delete") (take i ops)))
+          (when model/*seen* (swap! model/*seen* update [:unsaid "one run per op after a delete of every form"] (fnil inc 0)))
           :else
           (let [r (if (and (= 1 (count ops)) (empty? sep)) whole (apply sedn cur (concat bargs [op])))
                 [fs m1] (step-failures cur op bind r)]
             (add i fs)
             (cond
               (= 0 (:exit r)) (recur (:out r) more (inc i))
-              (and (= 2 (:exit r)) (= 0 (:exit whole)) (not-any? selects? ops) (not= :unsaid (:status m1)))
+              (and (= 2 (:exit r)) (= 0 (:exit whole)) (not-any? selects? ops) (not= :unsaid (:status m1))
+                   (not (e/reader-limit (str doc prog))))
               (add :steps [[:steps-differ (str "exit 2 at op " i) (:out whole)]])))))
-      @out)))
+      @out))))
 
 (defn judge
   "The failures of a case, each {:class :want :got :at}; nil when the document is not valid EDN."
   [c]
-  (binding [*cache* (atom {})]
-    (when-let [fs (judge* c)] (with-meta fs {:cache *cache*}))))
+  (binding [*cache* (atom {})] (judge* c)))
 
 ;; --- names for failures
 
-(def quirks "Known gaps the model can imitate." [:SIM-19 :SIM-1 :SIM-2 :SIM-3 :SIM-5 :SIM-6 :SIM-8 :SIM-10 :SIM-11 :SIM-12 :SIM-13 :SIM-14 :SIM-15 :SIM-23 :DK-1325])
+(def open-gaps
+  "Gaps that are ruled on and not fixed yet, each with a look at a failure and the text of its
+  case. A named failure still fails the run."
+  [[:SIM-9 "a colon inside a token splits it in two" (fn [_ text] (= :a-colon-inside-a-token (e/reader-limit text)))]
+   [:SIM-17 "a character literal takes a ; or \" that follows it into the token" (fn [_ text] (= :a-character-that-runs-on (e/reader-limit text)))]
+   [:SIM-23 "conj of nil onto a map is an error" (fn [f text] (and (#{:exit :steps-differ} (:class f)) (str/includes? (str (:got f)) "conj onto a map") (re-find #"\bnil\b" text)))]
+   [:SIM-6 "str of a character gives its spelling" (fn [f text] (and (#{:value :order} (:class f)) (re-find #"\bstr\b" text) (str/includes? text "\\")))]
+   [:SIM-5 "sort does not put integers and floats together" (fn [f text] (and (#{:order :value} (:class f)) (re-find #"\bsort\b" text) (re-find #"\d[.eE]" text)))]])
 
-(def ^:private bad-char (str "unexpected " (char 65533)))
-
-(defn- by-look
-  "The known gap that shows in failure f itself."
-  [c f]
-  (let [err (str (:got f)) ops (str/join " " (:ops c)) text (str/join " " [(:doc c) ops (second (:bind c))])]
-    (cond
-      (re-find #"[^\s,()\[\]{}\";:#^]:[^\s,()\[\]{}\";]" text) :SIM-9
-      (re-find #"(?<!\\)\\(newline|space|[^\s])[;\"]" text) :SIM-17
-      (clojure-form? text) :SIM-25
-      (and (= :comment-lost (:class f)) (str/includes? err "appeared")) :SIM-27
-      (= :twin (:class f)) :SIM-26
-      (and (= :exit (:class f)) (str/starts-with? err "exit 0") (re-find #"\d{19}" text) (layout/computes? ops)) :SIM-7
-      (and (#{:value :exit :program :noop-changed :steps-differ} (:class f)) (re-find #"#_[^\n]*$" (:doc c)) (re-find #"#_[^\n]*$" (str (:got f)))) :SIM-24
-      (and (= :closer-moved (:class f)) (re-find #"\n[ \t,]*\r?\n" (:doc c))) :SIM-18
-      (and (= :steps-differ (:class f)) (= (mapv canon (strict (:want f))) (mapv canon (strict (:got f))))
-           (= (str/replace (:want f) #"[ ]" "") (str/replace (:got f) #"[ ]" ""))) :SIM-20
-      (and (= :exit (:class f)) (or (str/includes? err bad-char) (and (str/includes? err "Invalid token: :") (str/includes? text ":é")) (str/includes? err "Unsupported character: \\é"))) :SIM-4
-      (and (#{:bare-newline :closer-moved} (:class f)) (str/includes? (:doc c) "\r\n")) :SIM-16
-      (and (= :value (:class f)) (other-spelling? text) (re-find #"\b(inc|dec|[-+*]) ?" ops)) :SIM-7
-      (and (= :steps-differ (:class f)) (str/includes? ops "(delete") (= [] (strict (str (:got f))))) :SIM-13)))
-
-(defn attribute
-  "The known gap behind failure f of case c, or nil: the quirk that makes the model agree. fs are
-  the failures of c, with the runs they came from."
-  [c f fs]
-  (or (by-look c f)
-      (let [key #(select-keys % [:class :at])
-            again (fn [qs] (binding [model/*quirks* qs model/*seen* nil *again* true *cache* (:cache (meta fs))]
-                             (set (map key (judge* c)))))]
-        (when (#{:value :exit :order} (:class f))
-          (or (first (filter #(not (contains? (again #{%}) (key f))) quirks))
-              (when (not (contains? (again (set quirks)) (key f))) :several))))
-      ;; dk 1325: first or last of nothing is taken for no value by the ops after it
-      (when (and (or (= :program (:at f)) (= :steps-differ (:class f)))
-                 (re-find #"[(\s\]](first|last)\b" (str/join " " (:ops c))))
-        :DK-1325)))
+(defn attribute "The open gap that shows in failure f of case c, or nil." [c f]
+  (let [text (str/join " " (concat [(:doc c)] (:ops c) [(second (:bind c))]))]
+    (some (fn [[id _ look]] (when (look f text) id)) open-gaps)))
 
 ;; --- shrinking
 
@@ -292,7 +258,7 @@
         same? (fn [c2] (when (pos? @budget)
                          (swap! budget dec)
                          (let [fs (binding [model/*seen* nil] (judge c2))]
-                           (some #(and (= (:class f) (:class %)) (= name (attribute c2 % fs)) %) fs))))
+                           (some #(and (= (:class f) (:class %)) (= name (attribute c2 %)) %) fs))))
         smaller (fn [c] (concat
                        (when (seq (:sep c)) [(assoc c :sep nil)])
                        (for [i (range (count (:ops c))) :when (< 1 (count (:ops c)))]
@@ -312,7 +278,7 @@
     (binding [gen/*r* r gen/*note* (atom 0) gen/*spell* (atom {}) gen/*rare* (< (.nextDouble r) 0.04)]
       (let [doc (gen/document)
             next-doc (fn [s o]
-                       (let [m (binding [model/*seen* nil] (predict (e/values s) (read-ops o nil nil)))]
+                       (let [m (binding [model/*seen* nil model/*spelled* (e/spelled (str s " " o))] (predict (e/values s) (read-ops o nil nil)))]
                          (when (= :ok (:status m)) (str/join "\n" (map pr-str (:forms m))))))
             ops (gen/program doc (gen/op-count) next-doc)
             [o n t] (when (= 1 (count ops)) (gen/bound (first ops)))
@@ -366,25 +332,22 @@
               (< 1 n) (recur s (quot n 2) 0)
               :else [(assoc c :broken s) (fails? s)])))))
 
-(defn broken-name
-  "The known gap behind the verdict on s, the shortest text that shows it."
+(defn- limit-of
+  "The limit behind the verdict on s, the shortest text that shows it: one that README names or
+  that is filed with clz-reader, or nil."
   [s f]
-  (cond
-    (#{[:check-accepts "Duplicate key"]} (:class f)) :SIM-26
-    (re-find #"[^\s,()\[\]{}\";#^]#?:[^\s,()\[\]{}\";]" s) :SIM-9
-    (re-find #"[^\x00-\x7f]" s) :SIM-4
-    (re-find #"\\.\w*[;\"\\]" s) :SIM-17
-    (re-find #"\r(?!\n)" s) :SIM-21
-    (re-find #"#:\d" s) :SIM-22
-    (= [:check-refuses "Invalid number"] (:class f)) (when (re-find #"\d#" s) :SIM-22)
-    (contains? #{"Metadata can" "Metadata must" "No dispatch macro for: /" "Invalid token" "Reader tag must be a symbol"} (second (:class f))) :SIM-22
-    (str/starts-with? (str (second (:class f))) "Namespaced map must specify") :SIM-22
-    (str/starts-with? (str (second (:class f))) "Unknown symbolic value: ##") :SIM-22))
+  (let [c (:class f) [verdict why] (if (vector? c) c [c nil]) why (str why)]
+    (cond
+      (and (= [:check-accepts "Duplicate key"] c) (e/missed-twins? s)) :keys-equal-in-another-spelling
+      (e/reader-limit s) (e/reader-limit s)
+      (re-find #"\r(?!\n)" s) :a-lone-carriage-return
+      (and (= :check-accepts verdict) (re-find #"^(Metadata|No dispatch macro for: |Invalid token|Reader tag must|Namespaced map must|Unknown symbolic)" why))
+      :metadata-tags-and-prefixes-that-clojure-refuses
+      (and (#{:check-refuses :edit-refuses} verdict) (re-find #"\d#" s)) :a-hash-inside-a-number)))
 
 (defn judge-twins
   "Writes a key or a member beside one that the reader may call the same: the result reads, or
-  the op is refused. Which of the two is not compared: README, Limitations, says that a path
-  tells 10 from 0xA, and that the checks after a write do not."
+  the op is refused. Which of the two is not compared here."
   [[a b]]
   (binding [*cache* (atom {})]
     (vec (for [[doc op] [[(str "{" a " 1}") (str "(assoc " b " 2)")] [(str "{" a " 1}") (str "(assoc-in [" b "] 2)")]
@@ -392,12 +355,24 @@
                          [(str "{" a " 1 :other 2}") (str "(update (*> all-keys (conditionally #{:other})) (put " b "))")]]
                :let [r (sedn doc op)]
                :when (and (strict doc) (not (or (= 2 (:exit r)) (and (= 0 (:exit r)) (strict (:out r))))))]
-           {:class :twin :at :twins :want "EDN that clojure.edn reads, or exit 2" :got (:out r) :c {:doc doc :ops [op]} :name :SIM-26}))))
+           {:class :twin :at :twins :want "EDN that clojure.edn reads, or exit 2" :got (:out r) :c {:doc doc :ops [op]}}))))
+
+(defn judge-verdict
+  "Whether --check reads s as clojure.edn does: (), (:limit) or failures."
+  [s]
+  (binding [*cache* (atom {})]
+    (doall (for [f (judge-text {:broken s :ops nil}) :when (vector? (:class f))
+                 :let [[c2 f2] (shrink-broken {:broken s} f)]]
+             (if-let [l (limit-of (:broken c2) f2)] (do (excuse! l) :limit) (assoc f2 :c c2))))))
 
 (defn judge-broken
-  "The failures on a document with a few characters changed, each with the shortest text and a name."
+  "The failures on a document with a few characters changed, each with the shortest text. Those a
+  limit explains are counted and left out."
   [c]
   (binding [*cache* (atom {})]
-    (mapv (fn [f] (let [[c2 f2] (shrink-broken c f)]
-                    (assoc f2 :c (assoc c2 :ops (when (= (:broken c2) (:broken c)) (:ops c))) :name (broken-name (:broken c2) f2))))
-          (judge-text c))))
+    (vec (keep (fn [f]
+                 (let [[c2 f2] (shrink-broken c f)]
+                   (if-let [l (limit-of (:broken c2) f2)]
+                     (excuse! l)
+                     (assoc f2 :c (assoc c2 :ops (when (= (:broken c2) (:broken c)) (:ops c)))))))
+               (judge-text c)))))

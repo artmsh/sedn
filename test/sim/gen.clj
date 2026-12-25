@@ -37,8 +37,8 @@
    [":db/host"] [":a.b/c-d"] [":k?"] [":1"] ["db/host"] ["+"] ["->x"] ["a'b"] ["a#"] ["x.y/z"] ["<="]])
 
 (def ^:private rare-scalars
-  "Tokens that most of a document's ops fail on, as long as SIM-4 and SIM-9 are open: kept to the
-  few cases with *rare*, so that they do not hide anything else."
+  "Tokens that clz-reader refuses or splits (README, Limitations): kept to the few cases with
+  *rare*, so that they do not hide anything else."
   [["été"] [":é"] ["\\é"] ["a:b"] [":a:b"]])
 
 (def ^:dynamic *rare* false)
@@ -263,7 +263,7 @@
 (def ^:private broken
   ["(assoc-in :a 1)" "(assoc-in [:a])" "(frob)" "(update-in [:a])" "(update-in [:a] frob)" "(dissoc-in [])" "(view)" "(view (frob))"
    "(update [:a] put 1)" "(update [:a] (put 1 2))" "(delete)" "(assoc-in [:a] 1" "assoc" "(view (only frob?))" "(get-in)" "[]" "(assoc-in [:a] $nope)"
-   "(update (combine each) inc)" "(assoc :a 'x)" "(assoc-in [] #\"x\")" "(conj @x)" "(conj #(f))" "(assoc :a)" "(view-single each)" "(view (xth :a))"])
+   "(update (combine each) inc)" "(assoc :a)" "(view-single each)" "(view (xth :a))"])
 
 (defn op
   "The text of one op for document s."

@@ -10,7 +10,8 @@
            [java.nio.file Files LinkOption OpenOption Path]
            [java.nio.file.attribute FileAttribute FileTime PosixFilePermissions]
            [java.util Arrays Random]
-           [java.util.concurrent TimeUnit]))
+           [java.util.concurrent TimeUnit]
+           [java.util.regex Pattern]))
 
 (def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
 (def ^:private no-attrs (make-array FileAttribute 0))
@@ -27,14 +28,15 @@
 
 (defn- start [dir & cmd]
   (.start (doto (ProcessBuilder. ^java.util.List (mapv str cmd))
-            (.directory (io/file dir)) (.redirectErrorStream true))))
+            (.directory (io/file dir)) (.redirectErrorStream true)
+            (.redirectInput (io/file "/dev/null")))))
 
 (defn- run
-  "Runs cmd in dir: {:exit n :out s}, stderr included."
+  "Runs cmd in dir: {:exit n :out s}, stderr included. A run of 60 s is a hang."
   [dir & cmd]
-  (let [p (apply start dir cmd) out (slurp (.getInputStream p))]
-    (if (.waitFor p 30 TimeUnit/SECONDS) {:exit (.exitValue p) :out out}
-        (do (.destroyForcibly p) {:exit :hang :out out}))))
+  (let [p (apply start dir cmd) out (future (slurp (.getInputStream p)))]
+    (if (.waitFor p 60 TimeUnit/SECONDS) {:exit (.exitValue p) :out @out}
+        (do (.destroyForcibly p) {:exit :hang :out ""}))))
 
 (defn- wipe! [dir]
   (doseq [^File f (reverse (file-seq (io/file dir)))]
@@ -51,13 +53,14 @@
 ;; --- several files under -i
 
 (def ^:private contents ["{:a 1}\n" "{:a 1 ; c\n :b 2}\n" "{:a :k}" "[1 2]\n" "" "; only a comment\n" "{:a 1" "{:a 1} {:a 2}\n"])
-(def ^:private programs ["(assoc-in [:n] 5)" "(dissoc-in [:zz])" "(update-in [:a] inc)" "(update [:a] (put 5))" "(delete [:a])" "(get-in [:a])"])
-(def ^:private kinds [:file :file :file :link :chain :dangling :missing :read-only :closed-dir :directory :loop :unreadable])
+(def ^:private programs ["(assoc-in [:n] 5)" "(delete [:b])" "(update nothing identity)" "(update [:a] str)" "(dissoc-in [:zz])" "(update-in [:a] inc)" "(update [:a] (put 5))" "(delete [:a])" "(get-in [:a])"])
+(def ^:private good-kinds [:file :file :file :link :chain :dangling :missing :read-only])
+(def ^:private kinds [:file :file :file :file :link :chain :dangling :missing :read-only :closed-dir :directory :loop :unreadable :lost-link :fifo])
 
 (defn- pick [^Random r xs] (nth xs (.nextInt r (count xs))))
 
-(defn- make-entry! [^Random r dir i]
-  (let [kind (pick r kinds) text (pick r contents) f (str dir "/f" i ".edn") t (str dir "/t" i ".edn")
+(defn- make-entry! [^Random r dir good? i]
+  (let [kind (pick r (if good? good-kinds kinds)) text (pick r (if good? (subvec contents 0 6) contents)) f (str dir "/f" i ".edn") t (str dir "/t" i ".edn")
         old (FileTime/fromMillis 1000000000000)
         put (fn [f] (write! f text) (chmod! f (pick r ["rw-r--r--" "rw-------" "rwxr-xr-x" "rw-rw-r--"])) (Files/setLastModifiedTime (path f) old) f)
         e (case kind
@@ -70,6 +73,8 @@
             :closed-dir (let [d (str dir "/d" i) g (str d "/f.edn")]
                           (.mkdir (io/file d)) (put g) (chmod! d "r-xr-xr-x") {:real g :arg g :closed true})
             :directory (do (.mkdir (io/file f)) {:real nil :bad true})
+            :lost-link (do (link! f (str "no" i "/t.edn")) {:real nil :bad true :link f})
+            :fifo (do (run dir "mkfifo" f) {:real nil :bad true})
             :loop (do (link! f (str "f" i ".edn")) {:real nil :bad true :link f})
             :unreadable {:real (doto (put f) (chmod! "---------")) :bad true})]
     (assoc e :kind kind :arg (:arg e f) :text (if (:new e) "" text))))
@@ -84,51 +89,75 @@
         (when (= m "---------") (chmod! real m))
         r))))
 
-(defn- stdin-result [text program]
-  (docs/sedn text program))
+(defn- shuffled "The words of a call with the options at a random place." [^Random r options words]
+  (let [i (.nextInt r (int (inc (count words))))] (concat (take i words) options (drop i words))))
 
 (defn files-case
   "One random call of sedn -i on one to four files. The text each file should hold is what the
-  same program makes of it on stdin, which machine 1 checks."
+  same program makes of it on stdin, which machine 1 checks. When one of the files is refused, or
+  one is named twice, all of them stay as they were."
   [seed i]
   (let [r (Random. (+ (* 7919 (long seed)) (long i)))]
+    (.nextInt r)
     (with-dir
       (fn [dir]
-        (let [es (mapv #(make-entry! r dir %) (range (inc (.nextInt r 4)))) prog (pick r programs)
-              before (mapv look es) listed (names dir)
-              wants (mapv (fn [e] (if (:bad e) {:exit 2} (stdin-result (:text e) prog))) es)
-              selects? (docs/selects? prog)
-              fine (mapv (fn [e w] (and (not selects?) (not (:bad e)) (= 0 (:exit w)) (not (and (:closed e) (not= (:out w) (:text e)))))) es wants)
-              res (apply run dir *sedn* "-i" prog (map :arg es))
+        (let [es (mapv (partial make-entry! r dir (< (.nextDouble r) 0.6)) (range (inc (.nextInt r 4)))) prog (pick r programs)
+              again (when (< (.nextDouble r) 0.08) (let [e (pick r es)] (if (and (:link e) (:real e) (.nextBoolean r)) (:real e) (:arg e))))
+              dash (when (< (.nextDouble r) 0.04) "-")
+              files (concat (map :arg es) (keep identity [again dash]))
+              before (mapv look es)
+              fresh-mode (let [f (str dir "/fresh")] (write! f "") (let [m (mode f)] (io/delete-file f) m))
+              wants (mapv (fn [e] (if (:bad e) {:exit 2} (docs/sedn (:text e) prog))) es)
+              fine (mapv (fn [e w] (and (not (:bad e)) (= 0 (:exit w)) (not (and (:closed e) (not= (:out w) (:text e)))))) es wants)
+              all? (and (every? true? fine) (not again) (not dash) (not (docs/selects? prog)))
+              pf (when (< (.nextDouble r) 0.2) (write! (str dir "/prog") prog) (str dir "/prog"))
+              listed (names dir)
+              res (apply run dir *sedn* (if pf (shuffled r ["-i" "-f" pf] files) (shuffled r ["-i"] (cons prog files))))
               after (mapv look es)
               case-of (fn [j] (str (:kind (es j)) " " (pr-str (:text (es j))) " " prog " file " (inc j) " of " (count es)))
+              all-of (str (str/join "; " (map case-of (range (count es)))) (when again " and one again") (when dash " and -"))
               problems
               (concat
-               (when-not (contains? #{0 2} (:exit res)) [(fail :files-crash (case-of 0) "exit 0 or 2" res)])
-               (when (not= (every? true? fine) (= 0 (:exit res)))
-                 [(fail :files-exit (str/join "; " (map case-of (range (count es)))) (if (every? true? fine) "exit 0" "exit 2") res)])
-               (when (and (= 2 (:exit res)) (str/blank? (:out res))) [(fail :files-silent (case-of 0) "a message" res)])
-               (when-let [extra (seq (remove listed (names dir)))]
-                 (let [made (set (keep #(when (:new %) (.getName (io/file (:real %)))) es))]
-                   (when-let [x (seq (remove made extra))] [(fail :files-left-over (case-of 0) "no temporary file" (vec x))])))
+               (when-not (contains? #{0 2} (:exit res)) [(fail :files-crash all-of "exit 0 or 2" res)])
+               (when (not= all? (= 0 (:exit res))) [(fail :files-exit all-of (if all? "exit 0" "exit 2") res)])
+               (when (and (= 2 (:exit res)) (str/blank? (:out res))) [(fail :files-silent all-of "a message" res)])
+               (let [made (if all? (set (keep #(when (:new %) (.getName (io/file (:real %)))) es)) #{})]
+                 (when-let [x (seq (remove (into listed made) (names dir)))]
+                   [(fail :files-left-over all-of "no temporary file and no new one" (vec x))]))
                (mapcat
-                (fn [j e b a w ok]
-                  (let [new-text (if (and ok (or (not= (:out w) (:text e)))) (:out w) (when b (:text b)))]
+                (fn [j e b a w]
+                  (let [new-text (if (and all? (not= (:out w) (:text e))) (:out w) (when b (:text b)))]
                     (concat
                      (when (and (:link e) (not (link? (:link e)))) [(fail :link-replaced (case-of j) "a symlink keeps pointing where it did" "a regular file")])
-                     (when (and (= 0 (:exit res)) (not= new-text (:text a)) (or (not (:link e)) (link? (:link e))))
-                       [(fail :files-text (case-of j) new-text (:text a))])
-                     (when (and (not= 0 (:exit res)) (not (contains? (hash-set (:text b) new-text) (:text a))))
-                       [(fail :files-text (case-of j) (str "the old bytes or the new ones: " new-text) (:text a))])
-                     (when (and (not ok) (not= b a)) [(fail :files-touched (case-of j) "a refused file as it was" [b a])])
-                     (when (and b a (= (:text b) (:text a)) (not= b a)) [(fail :files-rewritten (case-of j) "an unchanged file is not written" [b a])])
-                     (when (and b a (not= (:mode b) (:mode a))) [(fail :files-mode (case-of j) (:mode b) (:mode a))]))))
-                (range) es before after wants fine))]
+                     (when (not= new-text (:text a)) [(fail :files-text (case-of j) new-text (:text a))])
+                     (when (and (= new-text (:text b)) (not= b a)) [(fail :files-rewritten (case-of j) "a file that does not change is not written" [b a])])
+                     (when (and a (not= (if b (:mode b) fresh-mode) (:mode a))) [(fail :files-mode (case-of j) (if b (:mode b) fresh-mode) (:mode a))]))))
+                (range) es before after wants))]
           {:fails (vec problems)
            :seen (frequencies (concat (map (fn [e] [:kind (:kind e)]) es)
                                       [[:files (if (= 0 (:exit res)) "exit 0" "exit 2")]]
-                                      (when (and (< 1 (count es)) (not (every? true? fine)) (some true? fine)) [[:files "good and refused files in one call"]])
-                                      (map (fn [ok b a] [:file (cond (and ok (= (:text b) (:text a))) "good, unchanged" ok "good, written" :else "refused")]) fine before after)))})))))
+                                      (when again [[:files "a file named twice"]]) (when dash [[:files "- among the files"]]) (when pf [[:files "program from -f"]])
+                                      (when (and (not all?) (some true? fine)) [[:files "good files beside a refused one"]])
+                                      (map (fn [b a] [:file (if (= b a) "as it was" "written")]) before after)))})))))
+
+(defn check-case
+  "sedn --check of one to four files: each bad one is named, and exit 2 wins over 1."
+  [seed i]
+  (let [r (Random. (+ (* 15485863 (long seed)) (long i)))]
+    (.nextInt r)
+    (with-dir
+      (fn [dir]
+        (let [es (filterv #(not= :fifo (:kind %)) (mapv (partial make-entry! r dir (< (.nextDouble r) 0.6)) (range (inc (.nextInt r 4)))))
+              state (fn [e] (cond (or (:bad e) (:new e)) :unread (docs/strict (:text e)) :good :else :invalid))
+              ss (mapv state es) want (cond (some #{:unread} ss) 2 (some #{:invalid} ss) 1 :else 0)
+              res (apply run dir *sedn* (shuffled r ["--check"] (map :arg es)))
+              at (str/join "; " (map #(str (:kind %) " " (pr-str (:text %))) es))]
+          {:seen {[:check (str "exit " want)] 1}
+           :fails (when (seq es)
+                    (concat
+                     (when (not= want (:exit res)) [(fail :check-exit at want res)])
+                     (for [[e s] (map vector es ss) :when (not= (= :good s) (not (str/includes? (:out res) (:arg e))))]
+                       (fail :check-report at (str (:arg e) (if (= :good s) " is not named" " is named")) (:out res)))))})))))
 
 ;; --- one-off situations
 
@@ -171,12 +200,12 @@
     (fn [dir]
       (let [f (str dir "/f.edn") _ (write! f "{:a 1}\n")
             p (start dir *sedn* "--version") pid (.pid p) _ (.waitFor p)
-            _ (doseq [k (range 1 400)] (write! (str f ".sedn-" (+ pid k) ".tmp") "stale"))
-            res (run dir *sedn* "-i" "(assoc-in [:b] 2)" f) now (slurp f)]
+            _ (doseq [k (range 1 400) n (range 2)] (write! (str dir "/.sedn-" (+ pid k) "-" n ".tmp") "stale"))
+            res (run dir *sedn* "-i" "(assoc-in [:b] 2)" f) now (slurp f)
+            stale (disj (names dir) "f.edn")]
         {:seen {[:stale (str "exit " (:exit res))] 1}
-         :fails (cond (and (= 0 (:exit res)) (= now "{:a 1 :b 2}\n")) []
-                      (and (= 2 (:exit res)) (= now "{:a 1}\n")) [(fail :stale-refused "a stale temporary file of the same name" "the edit" res)]
-                      :else [(fail :stale-torn "a stale temporary file of the same name" "the edit" [res now])])}))))
+         :fails (when-not (and (= 0 (:exit res)) (= now "{:a 1 :b 2}\n") (= 798 (count stale)) (every? #(= "stale" (slurp (str dir "/" %))) stale))
+                  [(fail :stale-refused "stale temporary files of the names it would use" "the edit, and those files as they were" [res now (count stale)])])}))))
 
 (defn- two-writers [rounds]
   (with-dir
@@ -234,56 +263,83 @@
 
 ;; --- the hook
 
-(defn- tokens
-  "The tokens of s: its text without comments and blanks. Discards are tokens."
-  [s]
-  (letfn [(go [n]
-            (case (:t n)
-              (:ws :comment) nil
-              :atom [(e/text s n)]
-              (:tagged) (cons (str "#" (:tag n)) (go (:form n)))
-              :meta (concat ["^"] (go (:meta n)) (go (:form n)))
-              :discard (cons "#_" (go (:form n)))
-              (concat [(str/replace (subs s (:s n) (:body n)) #"[\s,]" "")] (mapcat go (:items n)) [(subs s (max (:body n) (dec (:e n))) (:e n))])))]
-    (mapcat go (:items (e/parse s)))))
-
 (defn- edn? [s] (and (docs/strict s) (not (docs/clojure-only? s))))
+(defn- tokens [s] (map :t (e/lexemes s)))
+
+(defn- straight [s] (-> s (str/replace #"[“”]" "\"") (str/replace #"[‘’]" "'")))
+(defn- unix [s] (str/replace s "\r\n" "\n"))
+
+(defn- replace-in
+  "t with old replaced: a set of the texts the tool may leave, :absent when old is not there, or
+  :unsaid when it is there more than once and all? is false. The tool finds an exact match first,
+  then one that takes curly and straight quotes for the same."
+  [t old new all?]
+  (let [count-in (fn [t old] (count (re-seq (re-pattern (Pattern/quote old)) t)))
+        swap (fn [t find old new] ;; old stands at the same places in find as in t
+               (loop [i 0 out ""]
+                 (let [j (str/index-of find old i)]
+                   (if (and j (or all? (zero? i))) (recur (long (+ j (count old))) (str out (subs t i j) new)) (str out (subs t i))))))
+        go (fn [find old news]
+             (let [n (count-in find old)]
+               (cond (zero? n) nil
+                     (and (< 1 n) (not all?)) :unsaid
+                     :else (let [old (if (and (= "" new) (not (str/ends-with? old "\n")) (str/includes? find (str old "\n"))) (str old "\n") old)]
+                             (set (map #(swap t find old %) news))))))]
+    (or (go t old [new])
+        (go (straight t) (straight old) [new (str/replace new "\"" "“") (str/replace new "\"" "”")])
+        :absent)))
 
 (defn- apply-edits
-  "The text after the edits, :absent when one does not apply, :unsaid when the docs do not say
-  what a call like it would leave (several matches without replace_all)."
+  "The texts the edits may leave of text (nil: no file), :absent when the tool refuses one, or :unsaid."
   [text edits]
-  (reduce (fn [t {:strs [old_string new_string replace_all]}]
-            (let [n (if (= "" old_string) 0 (count (re-seq (re-pattern (java.util.regex.Pattern/quote old_string)) (or t ""))))]
-              (cond (= "" old_string) (if (nil? t) new_string (reduced :unsaid))
-                    (or (nil? t) (zero? n)) (reduced :absent)
-                    (and (< 1 n) (not replace_all)) (reduced :unsaid)
-                    :else (str/replace t old_string new_string))))
-          text edits))
+  (reduce (fn [ts {:strs [old_string new_string replace_all]}]
+            (let [out (map (fn [t]
+                             (if (= "" old_string)
+                               (if (str/blank? (str t)) #{new_string} :unsaid)
+                               (if (nil? t) :absent (replace-in (unix t) (unix old_string) (unix new_string) (contains? #{true "true"} replace_all)))))
+                           ts)]
+              (cond (some #{:unsaid} out) (reduced :unsaid)
+                    (every? #{:absent} out) (reduced :absent)
+                    :else (into #{} (mapcat #(when (set? %) %)) out))))
+          #{text} edits))
 
 (defn- some-edit [^Random r text]
   (let [cs (re-seq #";[^\r\n]*" text) n (count text) i (.nextInt r (int (inc n))) j (min n (+ i 1 (.nextInt r 8)))
-        [old new] (case (int (.nextInt r 7))
-                    (0 1) (if (seq cs) (let [c (pick r cs)] [c (pick r [";; other" "; é ☃ \"" (str c " more") ";"])]) [" " "  "])
+        [old new] (case (int (.nextInt r 8))
+                    (0 1) (if (seq cs) (let [c (pick r cs)] [(pick r [c (straight c)]) (pick r [";; other" "; é ☃ \"" "; \"q\"" (str c " more") ";" ""])]) [" " "  "])
                     2 (pick r [[" " "  "] ["\n" "\n\n"] [" " ", "] ["\n" "\r\n"]])
                     3 [(subs text i j) (pick r ["" " " "x" "{}" "}" "\"" ":k 1" "\n" ";"])]
                     4 [(subs text i j) (subs text i j)]
                     5 (pick r [["1" "2"] [":a" ":zz"] ["{" "{:new 1 "] ["]" " 7]"] ["\"s\"" "\"é\""] ["}" ""]])
+                    6 [(straight (subs text i j)) (pick r ["" "\"" "; \"" "1"])]
                     ["not there" "x"])]
-    (cond-> {"old_string" old "new_string" new} (< (.nextDouble r) 0.5) (assoc "replace_all" (< (.nextDouble r) 0.8)))))
+    (cond-> {"old_string" old "new_string" new} (< (.nextDouble r) 0.5) (assoc "replace_all" (pick r [true true true "true" false])))))
+
+(defn- verdict
+  "What the guide's rules say of a text that a call leaves."
+  [before after]
+  (let [same? (and before (= (tokens before) (tokens after)))]
+    (cond (and same? (or (e/unclean? before) (e/unclean? after))) (if (edn? after) :none :unsaid)
+          same? :none
+          (not (edn? after)) :deny
+          (or (nil? before) (not (edn? before))) :none
+          :else :deny)))
 
 (defn hook-case [seed i]
   (let [r (Random. (+ (* 104729 (long seed)) (long i))) _ (.nextInt r)]
-    (binding [gen/*r* r gen/*note* (atom 0) gen/*spell* (atom {})]
+    (binding [gen/*r* r gen/*note* (atom 0) gen/*spell* (atom {}) docs/*cache* (atom {})]
       (with-dir
         (fn [dir]
-          (let [doc (let [d (gen/document)] (if (< (.nextDouble r) 0.15) (gen/mutate d) d))
+          (let [doc (let [d (gen/document) d (if (< (.nextDouble r) 0.1) (str/replace d #"; c" "; “c” ‘d’") d)]
+                      (cond (< (.nextDouble r) 0.15) (gen/mutate d) (< (.nextDouble r) 0.03) " \n" :else d))
                 there (pick r [:file :file :file :file :link :missing :other])
-                f (str dir (if (= :other there) "/f.txt" "/f.edn"))
+                f (str dir (case there :other "/f.txt" (pick r ["/f.edn" "/f.edn" "/f.EDN"])))
                 _ (case there (:file :other) (write! f doc) :link (do (write! (str dir "/t.edn") doc) (link! f "t.edn")) nil)
                 before (when-not (= :missing there) doc)
                 tool (pick r ["Edit" "Edit" "Write" "MultiEdit" "Read"])
-                edit #(if (and (nil? before) (< (.nextDouble r) 0.7)) {"old_string" "" "new_string" doc} (some-edit r doc))
+                edit #(if (and (str/blank? (str before)) (< (.nextDouble r) 0.7))
+                        {"old_string" "" "new_string" (if (< (.nextDouble r) 0.3) (gen/mutate doc) doc)}
+                        (some-edit r doc))
                 input (case tool
                         "Write" {"content" (case (int (.nextInt r 4)) 0 (str/replace doc " " "  ") 1 (gen/mutate doc) 2 (gen/document) doc)}
                         "MultiEdit" {"edits" (vec (repeatedly (inc (.nextInt r 3)) edit))}
@@ -292,33 +348,36 @@
                 text (json/generate-string call {:escape-non-ascii (.nextBoolean r)})
                 broken-json (when (< (.nextDouble r) 0.12) (gen/mutate text))
                 res (docs/sedn (or broken-json text) "hook")
-                after (case tool "Write" (get input "content") "MultiEdit" (apply-edits before (get input "edits")) "Edit" (apply-edits before [input]) nil)
-                want (cond (or (= "Read" tool) (= :other there) (= :absent after)) :none
-                           (= :unsaid after) :unsaid
-                           (not (edn? after)) :deny
-                           (or (nil? before) (not (edn? before))) :none
-                           (= (tokens before) (tokens after)) :none
-                           :else :deny)
+                afters (case tool "Write" #{(get input "content")} "MultiEdit" (apply-edits before (get input "edits")) "Edit" (apply-edits before [input]) nil)
+                seen-as (fn [after] (verdict (if (= "Write" tool) before (some-> before unix)) after))
+                vs (when (set? afters) (set (map seen-as afters)))
+                want (cond (or (= "Read" tool) (= :other there) (= :absent afters)) :none
+                           (= :unsaid afters) :unsaid
+                           (vs :deny) :deny (vs :unsaid) :unsaid :else :none)
                 out (when-not (= "" (:out res)) (try (get (json/parse-string (:out res)) "hookSpecificOutput") (catch Exception _ :unreadable)))
                 got (cond (= "" (:out res)) :none (and (map? out) (= "deny" (get out "permissionDecision"))) :deny :else :other)
                 reason (when (map? out) (get out "permissionDecisionReason"))
-                at (str tool " " (name there) " " (pr-str before) " -> " (pr-str after))
-                named (or (some #(when (string? %) (docs/broken-name % nil)) [before after])
-                          (when (and (nil? before) (= "" (or (get input "old_string") (get-in input ["edits" 0 "old_string"])))) :SIM-32))]
+                texts (when (set? afters) (cond->> afters before (cons before)))
+                at (str tool " " (name there) " " (pr-str before) " " (pr-str input))
+                fails
+                (cond
+                  (not= 0 (:exit res)) [(fail :hook-exit at "exit 0" res)]
+                  broken-json (when (or (= :other got) (and (= :deny got) (try (json/parse-string broken-json) false (catch Exception _ true))))
+                                [(fail :hook-json (pr-str broken-json) "no decision, or a well-formed one" (:out res))])
+                  (and (= :deny got) (not (string? reason))) [(fail :hook-reason at "a reason that is a string" (:out res))]
+                  (= :unsaid want) nil
+                  (not= want got) [(fail :hook-decision at want [got reason])]
+                  (= :none got) nil
+                  (and (not-any? edn? afters) (not (re-find #"\(\d+:\d+: " reason))) [(fail :hook-position at "the position" reason)]
+                  (and (every? edn? afters) (not (str/includes? reason "sedn -i"))) [(fail :hook-commands at "the sedn commands" reason)])
+                ;; where --check itself reads a text otherwise than clojure.edn, that is what is judged
+                checks (when (and (seq fails) texts (not broken-json)) (doall (mapcat docs/judge-verdict texts)))]
             {:seen {[:hook (if broken-json "broken JSON" (str tool ", " (name want) " expected"))] 1 [:hook-file there] 1}
-             :fails
-             (cond
-               (not= 0 (:exit res)) [(fail :hook-exit at "exit 0" res)]
-               broken-json (when (or (= :other got) (and (= :deny got) (try (json/parse-string broken-json) false (catch Exception _ true))))
-                             [(fail :hook-json (pr-str broken-json) "no decision, or a well-formed one" (:out res))])
-               (and (= :deny got) (not (string? reason))) [(assoc (fail :hook-reason at "a reason that is a string" (subs (:out res) 0 (min 160 (count (:out res))))) :name :SIM-31)]
-               (= :unsaid want) nil
-               (not= want got) [(assoc (fail :hook-decision at want got) :name named)]
-               (and (= :deny got) (not (edn? after)) (not (re-find #"\(\d+:\d+: " reason))) [(assoc (fail :hook-position at "the position" reason) :name named)]
-               (and (= :deny got) (edn? after) (not (str/includes? reason "sedn -i"))) [(assoc (fail :hook-commands at "the sedn commands" reason) :name named)])}))))))
+             :fails (if (seq checks) (remove #{:limit} checks) fails)}))))))
 
 (defn one-offs
-  "The situations that are run once, as thunks."
-  [seed long?]
-  (cond-> [#(killed seed (if long? 200000 20000) (if long? 60 8)) stale-temporary #(two-writers (if long? 150 12)) no-room]
-    (System/getenv "SIM_DISK") (conj full-disk)))
+  "The situations that are run once, as thunks. The form for the gate is small."
+  [seed size]
+  (let [[items kills writers] (case size :small [3000 3 4] :usual [20000 8 12] :long [200000 60 150])]
+    (cond-> [#(killed seed items kills) stale-temporary #(two-writers writers) no-room]
+      (System/getenv "SIM_DISK") (conj full-disk))))

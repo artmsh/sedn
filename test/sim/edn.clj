@@ -4,13 +4,14 @@
   sim.model and sim.layout read documents through it. It shares nothing with sedn or
   clz-reader; sim.docs checks every value it reads against clojure.edn."
   (:require [clojure.edn :as edn]
+            [clojure.string :as str]
             [flatland.ordered.map :refer [ordered-map]]
             [flatland.ordered.set :refer [ordered-set]]))
 
 (defn- bad! [pos why]
   (throw (ex-info why {:edn :bad :pos pos})))
 
-(def ^:private ends #{\space \, \tab \newline \return \formfeed \( \) \[ \] \{ \} \" \;})
+(def ^:private ends #{\space \, \tab \newline \return \formfeed \( \) \[ \] \{ \} \" \; \\ \^})
 (def ^:private blank #{\space \, \tab \newline \return \formfeed})
 
 (defn- run-end
@@ -93,8 +94,13 @@
 (defn forms [node] (remove trivia? (:items node)))
 (defn text [s node] (subs s (:s node) (:e node)))
 
+(def ^:private ^:dynamic *twice* "Collects the groups of equal keys and members instead of an error; an atom." nil)
+
 (defn- distinct! [node ks]
-  (when-not (apply distinct? ::none ks) (bad! (:s node) "duplicate key")))
+  (when-not (apply distinct? ::none ks)
+    (if *twice*
+      (swap! *twice* into (filter next (vals (group-by identity ks))))
+      (bad! (:s node) "duplicate key"))))
 
 (defn- in-ns [n k]
   (if (or (keyword? k) (symbol? k))
@@ -158,5 +164,80 @@
                 (sequential? x) [:list (mapv c x)]
                 (tagged-literal? x) [:tagged (:tag x) (c (:form x))]
                 (and (double? x) (Double/isNaN x)) :nan
+                (instance? clojure.lang.BigInt x) [:N x]
+                (decimal? x) [:M (str x)]
                 :else x)]
      (if-let [m (own-meta x)] [:meta (into {} (map (fn [[k v]] [(canon k) (canon v)])) m) body] body))))
+
+(defn- reader-key
+  "x as clz-reader compares keys: an integer with N, a decimal of another scale, a list beside a
+  vector, and maps and sets in another order are other keys (README, Limitations)."
+  [x]
+  (cond (map? x) [:map (mapv (fn [[k v]] [(reader-key k) (reader-key v)]) x)]
+        (set? x) [:set (mapv reader-key x)]
+        (vector? x) [:vec (mapv reader-key x)]
+        (sequential? x) [:list (mapv reader-key x)]
+        (tagged-literal? x) [:tagged (:tag x) (reader-key (:form x))]
+        :else (canon x)))
+
+(defn missed-twins?
+  "Whether s is EDN but for keys or members that are equal, all of them pairs clz-reader is known
+  to miss."
+  [s]
+  (let [found (atom [])]
+    (and (try (binding [*twice* found] (values s) true) (catch clojure.lang.ExceptionInfo _ false))
+         (seq @found)
+         (every? #(apply distinct? (map reader-key %)) @found))))
+
+;; --- tokens of a text that may not be EDN
+
+(defn lexemes
+  "The tokens of any text: [{:k kind :t text}]. Kinds: :string, :open (a string without its end),
+  :char, :mark (brackets, ^ and #_) and :atom. Comments and blanks are left out."
+  [^String s]
+  (let [n (.length s) at (fn [i] (when (< i n) (.charAt s i)))]
+    (loop [i 0 out []]
+      (if (>= i n)
+        out
+        (let [c (.charAt s i)
+              tok (fn [k e] {:k k :t (subs s i e) :next (at e)})
+              more (fn [t] (conj out t))]
+          (cond
+            (blank c) (recur (inc i) out)
+            (= \; c) (recur (run-end s i #{\newline}) out)
+            (= \" c) (let [e (try (string-end s i) (catch clojure.lang.ExceptionInfo _ nil))]
+                       (if (and e (<= e n)) (recur (long e) (more (tok :string e))) (recur n (more (tok :open n)))))
+            (= \\ c) (let [e (if (< (inc i) n) (run-end s (+ i 2) ends) n)] (recur (long e) (more (tok :char e))))
+            (#{\( \) \[ \] \{ \} \^} c) (recur (inc i) (more (tok :mark (inc i))))
+            (and (= \# c) (#{\_ \{} (at (inc i)))) (recur (+ i 2) (more (tok :mark (+ i 2))))
+            :else (let [e (run-end s (inc i) ends)] (recur (long e) (more (tok :atom e))))))))))
+
+(defn unclean?
+  "Whether a text cannot be cut into tokens with certainty."
+  [s]
+  (boolean (or (re-find #"\r(?!\n)" s) (some #(or (= :open (:k %)) (and (= :char (:k %)) (#{\; \" \\ \^} (:next %)))) (lexemes s)))))
+
+(defn reader-limit
+  "Why clz-reader may read s otherwise than clojure.edn, by a limit that README names or that is
+  filed there, or nil: a colon inside a token, a token that is not ASCII, a character literal that
+  runs into what follows it."
+  [s]
+  (let [colon? (fn [^String t] (str/includes? (subs t (min (count t) (if (str/starts-with? t "#:") 2 1))) ":"))]
+    (some (fn [{:keys [k t next]}]
+            (case k
+              :atom (cond (re-find #"[^\x00-\x7f]" t) :a-token-outside-ASCII
+                          (colon? t) :a-colon-inside-a-token)
+              :char (cond (re-find #"[^\x00-\x7f]" t) :a-token-outside-ASCII
+                          (#{\; \" \\ \^} next) :a-character-that-runs-on)
+              nil))
+          (lexemes s))))
+
+(defn spelled
+  "The numbers of s that are not written as decimal integers or floats, by value: {10 0xA}."
+  [s]
+  (into {} (for [{:keys [k t]} (lexemes s)
+                 :when (and (= :atom k) (re-matches #"[+-]?\d.*" t))
+                 :let [v (try (atom-value t) (catch Exception _ nil))]
+                 :when (and (number? v) (or (not (or (instance? Long v) (double? v)))
+                                            (and (instance? Long v) (not (re-matches #"[+-]?(0|[1-9]\d*)" t)))))]
+             [v t])))
