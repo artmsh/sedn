@@ -57,7 +57,7 @@ eq "-i does not touch an unchanged file" "$before" "$after"
 mkdir "$dir/real"; printf '{:a 1}' >"$dir/real/t.edn"; ln -s real/t.edn "$dir/link.edn"
 "$sedn" -i '(assoc :b 2)' "$dir/link.edn"
 eq "-i through a symlink edits the target" '{:a 1 :b 2}' "$(cat "$dir/real/t.edn")"
-[ -L "$dir/link.edn" ]; eq "-i keeps the symlink" 0 $?
+eq "-i keeps the symlink" real/t.edn "$(readlink "$dir/link.edn")"
 
 "$sedn" -i '(assoc-in [:made] true)' "$dir/new.edn"
 eq "-i creates a missing file" '{:made true}' "$(cat "$dir/new.edn")"
