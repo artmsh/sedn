@@ -122,6 +122,7 @@ call "an entry moves into the comment after a character" deny '{:k \\a;d\n :b 1}
 call "the same for a named character" deny '[\\space;d\n 1]\n' Edit '{"old_string":"d\n 1","new_string":"d 1\n"}'
 call "a blank in the string after a character" deny '[\\a"x y"]\n' Edit '{"old_string":"x y","new_string":"x  y"}'
 call "an Edit that the tool refuses: old_string is new_string" allow '{:s "x\r\ny"}\r\n' Edit '{"old_string":"x","new_string":"x"}'
+call "LF to CRLF in a CRLF file, which the tool leaves as it was" allow '{:s "x\r\ny"}\r\n' Edit '{"old_string":"\n","new_string":"\r\n","replace_all":true}'
 call "a Write that changes nothing in such a file" allow '[\\a;d\n 1]\n' Write '{"content":"[\\a;d\n 1]\n"}'
 call "a comment after a character and a blank may change" allow '[\\; ;d\n 1]\n' Edit '{"old_string":";d","new_string":";e"}'
 

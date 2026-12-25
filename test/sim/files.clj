@@ -297,7 +297,14 @@
             (let [out (map (fn [t]
                              (if (= "" old_string)
                                (cond (= "" new_string) :absent (str/blank? (str t)) #{new_string} :else :unsaid)
-                               (if (or (nil? t) (= old_string new_string)) :absent
+                               (cond
+                                 (or (nil? t) (= old_string new_string)) :absent
+                                 ;; only the line ends differ: seen to leave a CRLF file as it was
+                                 (= (unix old_string) (unix new_string))
+                                 (cond (not (str/includes? (unix t) (unix old_string))) :absent
+                                       (re-find #"(?<!\r)\n" t) :unsaid
+                                       :else #{(unix t)})
+                                 :else
                                    ;; whether CR LF in new_string is read as LF is not said: either may be left
                                    (let [go #(replace-in (unix t) (unix old_string) % (contains? #{true "true"} replace_all)) a (go new_string) b (go (unix new_string))]
                                      (if (set? a) (into a b) a)))))

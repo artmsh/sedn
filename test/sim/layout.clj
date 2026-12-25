@@ -131,6 +131,8 @@
           (cond
             (or (nil? x) (nil? y)) nil
             (= y (inc x)) (when-not (or (= got (:text (nth ga y)))
+                                          ;; and one between a character and a comment
+                                          (and (str/starts-with? (:text (nth ga y)) ";") (= got (str " " (:text (nth ga y)))))
                                           ;; a blank between tokens that would otherwise touch
                                           (and (str/ends-with? got " ") (= (:text (nth ga y)) (subs got 0 (dec (count got))))
                                                (not (re-find #"\s$" (:text (nth ga y))))))

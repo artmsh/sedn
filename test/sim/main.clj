@@ -139,7 +139,8 @@
       (pool sedn seen fails [only]
             (fn [i] (let [c (docs/make-case seed i) fs (docs/judge c)]
                       (println "document\n" (:doc c)) (println "program\n" (str/join "\n " (:ops c)) (or (:bind c) ""))
-                      (doseq [f (concat (map #(assoc % :name (docs/attribute c %)) fs) (docs/judge-broken c))]
+                      (doseq [f (concat (map #(assoc % :name (docs/attribute c %)) fs) (docs/judge-broken c) (when (:twins c) (docs/judge-twins (:twins c))))]
+                        (swap! fails conj f)
                         (println (:class f) (:name f) "at" (:at f)) (show (merge {:c c} f))))))
       (do
         (run-documents sedn seed n seen fails)

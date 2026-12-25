@@ -303,7 +303,7 @@
   [s]
   (let [bad? (fn bad? [n] (or (and (= :atom (:t n)) (= \' (.charAt ^String s (:s n))))
                               (some bad? (concat (:items n) (keep n [:form :meta])))))]
-    (or (str/includes? s "#^") (re-find #"#_[\s,]*#_[\s,]*'" s)
+    (or (re-find #"#\^|#_[\s,]*#_[\s,]*'" (str/replace s #"(?s)\"(\\.|[^\"\\])*\"" "\"\""))
         (try (bad? (e/parse s)) (catch Exception ex (= "a map is missing" (ex-message ex)))))))
 
 (defn- reason
@@ -356,7 +356,7 @@
       (and (= :check-accepts verdict) (re-find #"^(Metadata|No dispatch macro for: |Invalid token|Reader tag must|Namespaced map must|Unknown symbolic)" why))
       :metadata-tags-and-prefixes-that-clojure-refuses
       (and (= :check-accepts verdict) (str/starts-with? why "Invalid number") (re-find #"#:\d" s)) :metadata-tags-and-prefixes-that-clojure-refuses
-      (and (#{:check-refuses :edit-refuses} verdict) (re-find #"\d#" s)) :a-hash-inside-a-number)))
+      (and (#{:check-refuses :edit-refuses} verdict) (re-find #"\d\.?#" s)) :a-hash-inside-a-number)))
 
 (defn judge-twins
   "Writes a key or a member beside one that the reader may call the same: the result reads, or
