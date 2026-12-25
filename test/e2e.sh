@@ -1,17 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end tests: the built binary against scratch files.
 #   test/e2e.sh PATH-TO-SEDN
-set -u
-sedn=$1
-dir=$(mktemp -d)
-trap 'rm -rf "$dir"' EXIT
-fails=0
-
-ok() { printf 'ok   %s\n' "$1"; }
-bad() { printf 'FAIL %s\n' "$1"; shift; printf '     %s\n' "$@"; fails=$((fails + 1)); }
-
-# eq NAME WANT GOT
-eq() { if [ "$2" == "$3" ]; then ok "$1"; else bad "$1" "want: $2" "got:  $3"; fi; }
+# shellcheck source=test/lib.bash
+. "$(dirname "$0")/lib.bash"
 
 # --- stdin, stdout, exit status
 eq "stdin to stdout" '{:a 2}' "$(printf '{:a 1}' | "$sedn" '(update-in [:a] inc)')"
@@ -42,7 +33,7 @@ eq "-i rewrites, comments kept" ';; keep me
 {:a 2 ; one
  :b 2
  :c 3}' "$(cat "$dir/f.edn")"
-eq "-i leaves no temporary file" 'f.edn' "$(cd "$dir" && ls f.edn*)"
+eq "-i leaves no temporary file" '' "$(leftovers "$dir")"
 
 chmod 600 "$dir/f.edn"
 "$sedn" -i '(dissoc-in [:c])' "$dir/f.edn"
@@ -57,7 +48,7 @@ eq "-i does not touch an unchanged file" "$before" "$after"
 mkdir "$dir/real"; printf '{:a 1}' >"$dir/real/t.edn"; ln -s real/t.edn "$dir/link.edn"
 "$sedn" -i '(assoc :b 2)' "$dir/link.edn"
 eq "-i through a symlink edits the target" '{:a 1 :b 2}' "$(cat "$dir/real/t.edn")"
-[ -L "$dir/link.edn" ]; eq "-i keeps the symlink" 0 $?
+eq "-i keeps the symlink" real/t.edn "$(readlink "$dir/link.edn")"
 
 "$sedn" -i '(assoc-in [:made] true)' "$dir/new.edn"
 eq "-i creates a missing file" '{:made true}' "$(cat "$dir/new.edn")"
@@ -147,5 +138,4 @@ out=$(j "$dir/h.edn" Read '{}' | hook)
 eq "hook: other tools are not its business" "" "$out"
 out=$(printf 'not json' | hook); eq "hook: unreadable input, no decision" "0:" "$?:$out"
 
-[ "$fails" -eq 0 ] && echo "all passed" || echo "$fails failed"
-exit "$fails"
+finish

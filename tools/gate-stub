@@ -1,0 +1,22 @@
+#!/bin/sh
+# The merge gate's stub. Installed by tools/install-gate.sh as reference-transaction in the repository's own
+# hooks folder: it runs the hooks/ of main, whatever is checked out. install-gate.sh says why.
+case $1 in prepared|committed) ;; *) exit 0 ;; esac
+moves=$(cat)
+case $moves in *refs/heads/[Mm][Aa][Ii][Nn]*) ;; *) exit 0 ;; esac
+hooks=$(git rev-parse --path-format=absolute --git-common-dir)/gate/hooks
+dir=$hooks/installed
+if tree=$(git rev-parse -q --verify refs/heads/main:hooks); then
+  if [ ! -d "$hooks/$tree" ]; then
+    # A name of its own first, so that nobody runs a half-written copy.
+    new=$(mktemp -d "$hooks/new.XXXXXX") && git archive -o "$new/tar" "$tree" && mkdir "$new/files" &&
+      tar -x -C "$new/files" -f "$new/tar" && { mv "$new/files" "$hooks/$tree" || [ -d "$hooks/$tree" ]; } || exit 1
+    rm -rf "$new"
+  fi
+  if [ "$1" = committed ] || grep -q gate-main "$hooks/$tree/reference-transaction" 2>/dev/null; then
+    dir=$hooks/$tree
+  fi
+fi
+# Only main's own hooks act on a move that is done.
+[ "$1" = prepared ] || [ "$dir" != "$hooks/installed" ] || exit 0
+printf '%s\n' "$moves" | "$dir/reference-transaction" "$1"
