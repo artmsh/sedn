@@ -42,13 +42,17 @@ const usage =
     \\  *            every value of a map, every element of a vector, list or set
     \\  {:k v ...}   in a vector, list or set: every element that is a map with these entries
     \\Metadata and tags are transparent: a path walks through ^:m {...} and #tag {...}.
+    \\A path has at most 512 segments.
     \\
     \\F is one of:
     \\  assoc K V ...   dissoc K ...   merge MAP ...   conj X ...   into COLL ...
     \\  inc   dec   + N   - N   * N   str X ...   not   sort
     \\  keys   vals   count   first   last   identity
     \\conj appends to a vector, adds to a set, prepends to a list, and on nothing makes a
-    \\vector. sort orders elements, or map entries by key.
+    \\vector. Arithmetic takes decimal integers of 64 bits and finite floats. sort orders
+    \\elements, or map entries by key: those numbers first, by value, then the rest by text.
+    \\first and last of a map give a [key value] entry, and into takes a map as such
+    \\entries. As arguments of F, * and {:k v} are plain keys.
     \\
     \\Lenses, after traversy (github.com/ctford/traversy), change what is there and
     \\create nothing: a missing key or index is not a focus.
@@ -78,7 +82,7 @@ const usage =
     \\  pos? neg? zero? identity
     \\
     \\$NAME in a program stands for the value bound with --arg NAME TEXT (a string, quoted
-    \\and escaped for you) or --edn NAME EDN (any form).
+    \\and escaped for you) or --edn NAME EDN (any form), under a tag, a quote or metadata too.
     \\
     \\  -i, --in-place    write the result back to each FILE
     \\  -r, --raw         print a selected string as its characters, not as a literal;
