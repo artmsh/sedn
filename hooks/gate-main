@@ -104,17 +104,19 @@ clean() {
     GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 "$@"
 }
 
-# perl -e "$limited" SECONDS LOCK RECORD COMMAND...: one run at a time, in a process group of its own that
-# ends as a whole. Exit 0 also when RECORD appeared while waiting, 124: out of time, 125: LOCK not free.
+# perl -e "$limited" SECONDS STATE KEY NAME LOG COMMAND...: one run at a time, in a process group of its own
+# that ends as a whole. A pass is recorded before the lock is let go, so a run that waited finds it.
+# Exit 124: out of time, 125: the lock is not free.
 # shellcheck disable=SC2016 # perl's variables
 limited='
   use Fcntl ":flock";
-  my ($limit, $lock, $record) = splice @ARGV, 0, 3;
-  my $end = time + $limit;
-  open my $l, ">>", $lock or die "$lock: $!\n";
+  use POSIX "strftime";
+  my ($limit, $state, $key, $name, $log) = splice @ARGV, 0, 5;
+  my $record = "$state/passed/$key"; my $end = time + $limit;
+  open my $l, ">>", "$state/lock" or die "$state/lock: $!\n";
   until (flock $l, LOCK_EX | LOCK_NB) { exit 125 if time >= $end; select undef, undef, undef, 0.2 }
   exit 0 if -e $record;
-  my $pid = fork; die "fork: $!\n" unless defined $pid;
+  my $start = time; my $pid = fork; die "fork: $!\n" unless defined $pid;
   if (!$pid) { setpgrp 0, 0; exec @ARGV or die "$ARGV[0]: $!\n" }
   setpgrp $pid, $pid;
   my $stop = sub {
@@ -125,7 +127,14 @@ limited='
   my $left = $end - time; alarm($left > 0 ? $left : 1);
   waitpid $pid, 0; my $status = $?;
   alarm 0; kill "KILL", -$pid;
-  exit($status & 127 ? 128 + ($status & 127) : $status >> 8)'
+  exit($status & 127 ? 128 + ($status & 127) : $status >> 8) if $status;
+  open my $said, "<", $log or die "$log: $!\n"; exit 0 if grep /^SKIPPED/, <$said>;
+  my $took = time - $start;
+  my $put = sub {
+    open my $f, ">", "$_[0].new" or die "$_[0]: $!\n"; print $f "$_[1]\n"; close $f or die "$_[0]: $!\n";
+    rename "$_[0].new", $_[0] or die "$_[0]: $!\n" };
+  $put->("$state/seconds", $took);
+  $put->($record, strftime("$name on %F %T, $took s", localtime))'
 
 limit=${SEDN_GATE_TIMEOUT:-$([ -n "$moving" ] && echo 60 || echo 900)}
 case $limit in ''|*[!0-9]*) denied "SEDN_GATE_TIMEOUT is not a number of seconds: $limit" ;; esac
@@ -147,31 +156,27 @@ passes() {
     clean git -C "$work/src" remote remove origin &&
     clean git -C "$work/src" -c advice.detachedHead=false checkout -q --detach "$commit"; } >&2 </dev/null ||
     denied "cannot export it"
-  log=$state/$short-$(printf %.7s "$1").log
+  log=$state/$short-$(printf %.7s "$1")-$$.log
   say "$short: running tools/gate.sh, at most $limit s, log $log"
-  start=$(date +%s)
   # The definition of clean cannot cross into perl, so perl runs inside it.
-  (cd "$work/src" && clean /usr/bin/perl -e "$limited" "$limit" "$state/lock" "$state/passed/$key" \
+  (cd "$work/src" && clean /usr/bin/perl -e "$limited" "$limit" "$state" "$key" "$short" "$log" \
     bash "$work/gate.sh") >"$log" 2>&1 </dev/null
   rc=$?
-  took=$(($(date +%s) - start))
   # shellcheck disable=SC2012 # the names are hashes
   ls -t "$state"/*.log | tail -n +21 | while read -r f; do rm -f "$f"; done
   if [ $rc != 0 ]; then
-    { echo "---"; if grep -q '^FAILED' "$log"; then sed -n '/^-- summary/,$p' "$log"; else tail -n 30 "$log"; fi | head -n 80; echo "---"; } >&2
+    { echo "---"; if grep -q '^-- summary' "$log"; then sed -n '/^-- summary/,$p' "$log"; else tail -n 30 "$log"; fi | head -n 80; echo "---"; } >&2
     case $rc in
       124) denied "the checks ran out of time ($limit s). Run hooks/gate-main $short, then try again; log $log" ;;
       125) denied "another run of the gate held $state/lock for $limit s; try again" ;;
-      *) denied "$(sed -n 's/^FAILED/failed:/p' "$log" | tr '\n' ' ')(exit $rc), log $log" ;;
+      *) denied "failed: $(sed -n 's/^FAILED \([^:]*\).*/\1/p' "$log" | paste -sd' ' -) (exit $rc), log $log" ;;
     esac
   fi
   grep -E '^(PASSED|SKIPPED|NOT RUN)' "$log" >&2
   if grep -q '^SKIPPED' "$log"; then
-    say "$short: passed in $took s with skipped checks, so the pass is not recorded"
+    say "$short: passed with skipped checks, so the pass is not recorded"
   else
-    [ -e "$state/passed/$key" ] || echo "$took" >"$state/seconds"
-    echo "$short on $(date '+%F %T'), $took s" >"$tmp/pass" && mv "$tmp/pass" "$state/passed/$key"
-    say "$short: passed in $took s"
+    say "$short: passed: $(cat "$state/passed/$key")"
   fi
 }
 

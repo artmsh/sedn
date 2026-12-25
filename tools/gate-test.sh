@@ -267,7 +267,7 @@ case "$1 ${2:-}" in
   *) echo "stub zig: $*"; exit 1 ;;
 esac
 EOF
-  printf '#!/bin/sh\ncat symbols\n' >"$bin/nm"
+  printf '#!/bin/sh\ncase $1 in *empty*) ;; *) cat symbols ;; esac\n' >"$bin/nm"
   printf '#!/bin/sh\n[ "$1" != --version ] || { echo "version: 9"; exit; }\n[ ! -e red-shell ] || { echo "SC0000 (warning)"; exit 1; }\nfor f; do echo "checked $f"; done\n' >"$bin/shellcheck"
   chmod +x "$bin"/*
   git init -q -b main "$w/checks" && cd "$w/checks" || exit 1
@@ -305,8 +305,8 @@ EOF
   touch red-e2e; checks "a test that fails with the release binary alone refuses" 1 "FAIL e2e"; eq "and nothing else does" "release " "$(only)"
   echo 'echo "FAIL x"; exit 1' >tools/gate-test.sh; checks "a failing test of the gate alone refuses" 1; eq "and nothing else does" "gate " "$(only)"
   echo 'Build Summary: 5/5 steps succeeded' >summary-test; checks "zero tests refuse" 1 "zig build test reported no tests"
-  printf 'Build Summary: 5/5 steps succeeded; 3/3 tests passed\n+- run test 3 pass (3 total) 1s\n+- run other 0 pass (0 total) 1s\n' >summary-test
-  checks "a test binary without tests refuses" 1 "has no tests"
+  echo 'info(verbose): /empty/test --cache-dir=x --seed=0x1 --listen=-' >>summary-test
+  checks "a test binary without tests refuses" 1 "a test binary has no tests: /empty/test"
   echo : >test/e2e.sh; checks "an end-to-end script without checks refuses" 1 "test/e2e.sh reported no tests"
   echo 'echo "FAIL new"; exit 1' >test/new.sh; checks "a new test script is found" 1 "test/new.sh against the release binary"
   echo '  sim   Simulate' >>steps; echo 'ok   sim' >summary-sim; checks "a new step is found" 0 "2 shell checks" "--- zig build sim"

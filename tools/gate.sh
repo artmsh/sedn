@@ -101,7 +101,6 @@ zig_steps() {
     [ -z "$skipped" ] || echo "$job: $skipped in zig build $step" >>"$tmp/$job.skipped"
     skips "$out"
     [ $((${unit:-0} + shell + cached)) -gt 0 ] || fail "zig build $step reported no tests"
-    ! grep -E '^[ |+-]*run .*[( ]0 total' "$out" || fail "a test binary of zig build $step has no tests"
     total_unit=$((total_unit + ${unit:-0})); total_shell=$((total_shell + shell))
   done <"$tmp/steps"
   [ -n "$seen" ] || fail "build.zig has no test step"
@@ -113,12 +112,15 @@ zig_steps() {
 # name, FILE.decltest.NAME for a declaration's, with the names of the structs around it after FILE.
 reached() {
   local bin
-  cat "$tmp"/step-*.log | sed -n 's/^info(verbose): \(.*\) --cache-dir=.* --listen=-$/\1/p' | sort -u |
-    while IFS= read -r bin; do nm "$bin"; done >"$tmp/symbols"
+  : >"$tmp/symbols"
+  while IFS= read -r bin; do
+    nm "$bin" | grep -E '^[0-9a-f]+ [tT] .*\.((decl)?test\.|test_[0-9]+$)' >"$tmp/found" || fail "a test binary has no tests: $bin"
+    cat "$tmp/found" >>"$tmp/symbols"
+  done < <(cat "$tmp"/step-*.log | sed -n 's/^info(verbose): \(.*\) --cache-dir=.* --listen=-$/\1/p' | sort -u)
   # shellcheck disable=SC2016 # perl's variables
   list '*.zig' | perl -e '
     open my $s, "<", shift or die; my (%have, $n);
-    while (<$s>) { $have{$1} = 1 if /^[0-9a-f]+ [tT] _?(.*?\.(?:test|decltest)[._].*)$/ }
+    while (<$s>) { $have{$1} = 1 if /^[0-9a-f]+ [tT] _?(.*)$/ }
     my @have = keys %have;
     while (my $file = <STDIN>) {
       chomp $file; next if $file eq "build.zig";
