@@ -117,15 +117,34 @@ fn sysError() []const u8 {
     return @tagName(c.errno(@as(c_int, -1)));
 }
 
+/// The largest input: macOS reads and writes no more than this in one call.
+const MAX_BYTES = std.math.maxInt(i32) - 1;
+
+const ReadError = error{ OutOfMemory, ReadFailed, OpenFailed, NotFound, TooLarge };
+
+/// Why a read failed, for a message; errno must be that of the failure.
+fn why(e: ReadError) []const u8 {
+    return switch (e) {
+        error.OutOfMemory => "out of memory",
+        error.NotFound => "no such file",
+        error.TooLarge => "too large, sedn takes less than 2 GiB",
+        error.ReadFailed, error.OpenFailed => sysError(),
+    };
+}
+
 /// Everything fd holds. O(size); one read for a regular file.
-pub fn readFd(fd: c.fd_t) error{ OutOfMemory, ReadFailed }![]u8 {
+pub fn readFd(fd: c.fd_t) ReadError![]u8 {
     var cap: usize = 1 << 16;
     var st: c.Stat = undefined;
-    if (c.fstat(fd, &st) == 0 and st.size > 0) cap = @intCast(st.size + 1);
+    if (c.fstat(fd, &st) == 0 and st.size > 0) {
+        if (st.size > MAX_BYTES) return error.TooLarge;
+        cap = @intCast(st.size + 1);
+    }
     var buf = try A.alloc(u8, cap);
     var n: usize = 0;
     while (true) {
-        if (n == buf.len) buf = try A.realloc(buf, buf.len * 2);
+        if (n > MAX_BYTES) return error.TooLarge;
+        if (n == buf.len) buf = try A.realloc(buf, @min(buf.len * 2, MAX_BYTES + 1));
         const r = c.read(fd, buf.ptr + n, buf.len - n);
         if (r < 0) {
             if (c.errno(r) == .INTR) continue;
@@ -138,7 +157,7 @@ pub fn readFd(fd: c.fd_t) error{ OutOfMemory, ReadFailed }![]u8 {
 }
 
 /// The file's bytes; null when there is no such file.
-pub fn readPath(path: [:0]const u8) error{ OutOfMemory, ReadFailed, OpenFailed }!?[]u8 {
+pub fn readPath(path: [:0]const u8) ReadError!?[]u8 {
     const fd = c.open(path, .{ .ACCMODE = .RDONLY });
     if (fd < 0) return if (c.errno(fd) == .NOENT) null else error.OpenFailed;
     defer _ = c.close(fd);
@@ -176,61 +195,187 @@ fn sameBytes(parts: []const []const u8, orig: []const u8) bool {
     return n == orig.len;
 }
 
-/// Replaces the file at path with parts: a temporary file beside it, then a
-/// rename, so a reader sees the old bytes or the new ones. A symlink keeps
-/// pointing where it did; the file keeps its mode.
-fn writeFile(path: [:0]const u8, parts: []const []const u8) void {
-    var real_buf: [std.posix.PATH_MAX]u8 = undefined;
-    const real: [:0]const u8 = if (c.realpath(path, &real_buf)) |p| mem.span(p) else path;
-    var mode: c.mode_t = 0o644;
-    var st: c.Stat = undefined;
-    const old = c.open(real, .{ .ACCMODE = .RDONLY });
-    if (old >= 0) {
-        if (c.fstat(old, &st) == 0) mode = st.mode & 0o7777;
-        _ = c.close(old);
-    }
-    const tmp = std.fmt.allocPrintSentinel(A, "{s}.sedn-{d}.tmp", .{ real, c.getpid() }, 0) catch die("out of memory", .{});
-    const fd = c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c_uint, mode));
-    if (fd < 0) die("{s}: cannot create {s}: {s}", .{ path, tmp, sysError() });
-    writeParts(fd, parts) catch {
-        const why = sysError();
-        _ = c.close(fd);
-        _ = c.unlink(tmp);
-        die("{s}: write failed: {s}", .{ path, why });
-    };
-    _ = c.fchmod(fd, mode);
-    _ = c.close(fd);
-    if (c.rename(tmp, real) != 0) {
-        const why = sysError();
-        _ = c.unlink(tmp);
-        die("{s}: cannot replace: {s}", .{ path, why });
-    }
-}
-
-fn readInput(path: ?[:0]const u8, missing_ok: bool) []u8 {
-    const p = path orelse return readFd(0) catch die("stdin: read failed: {s}", .{sysError()});
-    const got = readPath(p) catch |e| switch (e) {
-        error.OutOfMemory => die("out of memory", .{}),
-        else => die("{s}: {s}", .{ p, sysError() }),
-    };
-    return got orelse if (missing_ok) &.{} else die("{s}: no such file", .{p});
+fn readInput(path: ?[:0]const u8) ReadError![]u8 {
+    const p = path orelse return readFd(0);
+    return try readPath(p) orelse error.NotFound;
 }
 
 fn name(path: ?[:0]const u8) []const u8 {
     return path orelse "stdin";
 }
 
-fn check(files: []const ?[:0]const u8) u8 {
-    var bad: u8 = 0;
-    for (files) |f| {
-        const src = readInput(f, false);
-        if (doc_mod.describe(A, src, true)) |why| {
-            const s = std.fmt.allocPrint(A, "{s}:{s}\n", .{ name(f), why }) catch return 2;
-            _ = c.write(2, s.ptr, s.len);
-            bad = 1;
+/// A file under -i: what it holds and what takes its place.
+const Target = struct {
+    /// The path as it was given.
+    path: [:0]const u8,
+    src: []const u8 = "",
+    /// Null when there is no such file yet.
+    st: ?c.Stat = null,
+    /// Where the bytes go, links followed. Known from the start for a new file,
+    /// and once the file is to be written for one that exists.
+    real: [:0]const u8 = "",
+    out: engine_mod.Out = .{},
+    /// The new bytes, beside real, until the rename.
+    tmp: ?[:0]const u8 = null,
+
+    fn open(path: [:0]const u8) Target {
+        var t: Target = .{ .path = path };
+        // Without NONBLOCK the open of a FIFO waits for a writer.
+        const fd = c.open(path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true });
+        if (fd < 0) {
+            if (c.errno(fd) != .NOENT) die("{s}: {s}", .{ path, sysError() });
+            t.real = newPath(path);
+            return t;
         }
+        defer _ = c.close(fd);
+        var st: c.Stat = undefined;
+        if (c.fstat(fd, &st) != 0) die("{s}: {s}", .{ path, sysError() });
+        // A rename would put a file in the place of a device or a pipe.
+        if (!c.S.ISREG(st.mode)) die("{s}: not a regular file", .{path});
+        t.st = st;
+        t.src = readFd(fd) catch |e| die("{s}: {s}", .{ path, why(e) });
+        return t;
     }
-    return bad;
+
+    fn same(a: *const Target, b: *const Target) bool {
+        const x = a.st orelse return b.st == null and mem.eql(u8, a.real, b.real);
+        const y = b.st orelse return false;
+        return x.dev == y.dev and x.ino == y.ino;
+    }
+
+    /// Writes out to a temporary file beside the target; the message when it
+    /// cannot. A file keeps its mode, a new one gets what the umask leaves.
+    fn prepare(t: *Target) ?[]const u8 {
+        if (t.st != null) {
+            var buf: [std.posix.PATH_MAX]u8 = undefined;
+            const real = c.realpath(t.path, &buf) orelse return sysError();
+            t.real = A.dupeSentinel(u8, mem.span(real), 0) catch return "out of memory";
+        }
+        const mode: ?c.mode_t = if (t.st) |st| st.mode & 0o7777 else null;
+        const dir = std.fs.path.dirname(t.real) orelse ".";
+        // The name is short, so that it fits where that of the file does.
+        const tmp, const fd = for (0..1000) |i| {
+            const tmp = std.fmt.allocPrintSentinel(A, "{s}/.sedn-{d}-{d}.tmp", .{ dir, c.getpid(), i }, 0) catch return "out of memory";
+            const fd = c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c_uint, mode orelse 0o666));
+            if (fd >= 0) break .{ tmp, fd };
+            // Left by a run that was killed, or another target of this one.
+            if (c.errno(fd) != .EXIST) return failure("cannot write in its directory");
+        } else return "no name for a temporary file";
+        t.tmp = tmp;
+        writeParts(fd, t.out.parts.items) catch {
+            const msg = failure("write failed");
+            _ = c.close(fd);
+            return msg;
+        };
+        if (mode) |m| if (c.fchmod(fd, m) != 0) {
+            const msg = failure("cannot set the mode");
+            _ = c.close(fd);
+            return msg;
+        };
+        if (c.close(fd) != 0) return failure("write failed");
+        return null;
+    }
+
+    fn drop(t: *Target) void {
+        if (t.tmp) |tmp| _ = c.unlink(tmp);
+        t.tmp = null;
+    }
+};
+
+fn failure(what: []const u8) []const u8 {
+    return std.fmt.allocPrint(A, "{s}: {s}", .{ what, sysError() }) catch what;
+}
+
+/// Where a file that does not exist is to be made: what a dangling link points
+/// to, in a directory that is there.
+fn newPath(path: [:0]const u8) [:0]const u8 {
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    var p: []const u8 = path;
+    for (0..32) |_| {
+        const z = A.dupeSentinel(u8, p, 0) catch die("out of memory", .{});
+        const n = c.readlink(z, &buf, buf.len);
+        if (n < 0) break;
+        const to = buf[0..@intCast(n)];
+        p = if (std.fs.path.isAbsolute(to))
+            A.dupe(u8, to) catch die("out of memory", .{})
+        else
+            mem.concat(A, u8, &.{ std.fs.path.dirname(p) orelse ".", "/", to }) catch die("out of memory", .{});
+    } else die("{s}: too many links", .{path});
+    const base = std.fs.path.basename(p);
+    if (base.len == 0 or mem.endsWith(u8, p, "/")) die("{s}: no such file", .{path});
+    const dir = A.dupeSentinel(u8, std.fs.path.dirname(p) orelse ".", 0) catch die("out of memory", .{});
+    const real = c.realpath(dir, &buf) orelse die("{s}: {s}: {s}", .{ path, dir, sysError() });
+    return std.fmt.allocPrintSentinel(A, "{s}/{s}", .{ mem.span(real), base }, 0) catch die("out of memory", .{});
+}
+
+/// Edits the files in place. Each is read and computed, and its new bytes are
+/// written beside it, before the first rename: until then a failure leaves all
+/// of them as they were. A reader sees the old bytes or the new ones.
+fn editFiles(eng: *Engine, prog: engine_mod.Program, files: []const ?[:0]const u8) void {
+    for (files) |f| if (f == null) die("-i takes files, not stdin", .{});
+    const targets = A.alloc(Target, files.len) catch die("out of memory", .{});
+    for (files, targets, 0..) |f, *t, i| {
+        t.* = .open(f.?);
+        for (targets[0..i]) |*u| if (u.same(t)) die("{s} and {s} are one file", .{ u.path, t.path });
+    }
+    for (targets) |*t| _ = process(eng, prog, t.path, t.src, &t.out, false);
+
+    var changed: std.ArrayList(*Target) = .empty;
+    for (targets) |*t| if (!sameBytes(t.out.parts.items, t.src)) changed.append(A, t) catch die("out of memory", .{});
+    for (changed.items, 0..) |t, i| if (t.prepare()) |msg| {
+        for (changed.items[0 .. i + 1]) |u| u.drop();
+        die("{s}: {s}", .{ t.path, msg });
+    };
+    for (changed.items, 0..) |t, i| {
+        if (c.rename(t.tmp.?, t.real) == 0) continue;
+        const msg = failure("cannot replace");
+        for (changed.items[i..]) |u| u.drop();
+        if (i == 0) die("{s}: {s}", .{ t.path, msg });
+        var done: std.ArrayList(u8) = .empty;
+        for (changed.items[0..i]) |u| done.print(A, " {s}", .{u.path}) catch die("out of memory", .{});
+        die("{s}: {s}; already written:{s}", .{ t.path, msg, done.items });
+    }
+}
+
+/// Runs prog on src and appends the result to out; how many values it selected.
+fn process(eng: *Engine, prog: engine_mod.Program, file: ?[:0]const u8, src: []const u8, out: *engine_mod.Out, raw: bool) usize {
+    return eng.process(prog, src, out, raw) catch |e| switch (e) {
+        error.Fail => die("{s}: {s}", .{ name(file), eng.msg }),
+        error.Syntax => die("{s}:{s}", .{ name(file), doc_mod.describe(A, src, false) orelse " a prefix has no form to apply to" }),
+        error.OutOfMemory => die("out of memory", .{}),
+    };
+}
+
+/// Reports each file that is not valid EDN or cannot be read, and goes on.
+fn check(files: []const ?[:0]const u8) u8 {
+    var status: u8 = 0;
+    for (files) |f| {
+        const src = readInput(f) catch |e| {
+            eprint("{s}: {s}", .{ name(f), why(e) });
+            status = 2;
+            continue;
+        };
+        const fault = doc_mod.describe(A, src, true) orelse continue;
+        const s = std.fmt.allocPrint(A, "{s}:{s}\n", .{ name(f), fault }) catch return 2;
+        _ = c.write(2, s.ptr, s.len);
+        status = @max(status, 1);
+    }
+    return status;
+}
+
+/// The form of --arg NAME TEXT (a string literal of TEXT) or --edn NAME EDN.
+fn bound(eng: *Engine, option: []const u8, key: []const u8, value: []const u8) engine_mod.Form {
+    if (mem.eql(u8, option, "--arg")) {
+        var buf: std.ArrayList(u8) = .empty;
+        buf.append(A, '"') catch die("out of memory", .{});
+        engine_mod.escapeInto(A, &buf, value) catch die("out of memory", .{});
+        buf.append(A, '"') catch die("out of memory", .{});
+        return eng.atom(buf.items) catch die("out of memory", .{});
+    }
+    if (doc_mod.describe(A, value, false)) |fault| die("--edn {s}: {s}", .{ key, fault });
+    const form = eng.atom(value) catch die("--edn {s}: not one EDN form", .{key});
+    if (!(doc_mod.atEnd(form.src.doc, form.src.end) catch false)) die("--edn {s}: more than one EDN form", .{key});
+    return form;
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
@@ -241,8 +386,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var in_place = false;
     var raw = false;
     var checking = false;
-    var program: ?[]const u8 = null;
-    var files: std.ArrayList(?[:0]const u8) = .empty;
+    var program_file: ?[:0]const u8 = null;
+    // The program and the files. Which is which depends on all the options.
+    var words: std.ArrayList([:0]const u8) = .empty;
     var eng: Engine = .{ .a = A };
     var binds: std.ArrayList(engine_mod.Bind) = .empty;
 
@@ -272,22 +418,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             } else if (mem.eql(u8, arg, "-f") or mem.eql(u8, arg, "--file")) {
                 i += 1;
                 if (i >= args.len) die("{s} takes a file", .{arg});
-                program = readInput(args[i], false);
+                program_file = args[i];
             } else if (mem.eql(u8, arg, "--arg") or mem.eql(u8, arg, "--edn")) {
                 if (i + 2 >= args.len) die("{s} takes a name and a value", .{arg});
-                const value = args[i + 2];
-                var text: []const u8 = value;
-                if (arg[2] == 'a') {
-                    var buf: std.ArrayList(u8) = .empty;
-                    buf.append(A, '"') catch die("out of memory", .{});
-                    engine_mod.escapeInto(A, &buf, value) catch die("out of memory", .{});
-                    buf.append(A, '"') catch die("out of memory", .{});
-                    text = buf.items;
-                } else if (doc_mod.describe(A, value, false)) |why| {
-                    die("--edn {s}: {s}", .{ args[i + 1], why });
-                }
-                const form = eng.atom(text) catch die("--edn {s}: not one EDN form", .{args[i + 1]});
-                binds.append(A, .{ .name = args[i + 1], .form = form }) catch die("out of memory", .{});
+                const key = args[i + 1];
+                for (binds.items) |b| if (mem.eql(u8, b.name, key)) die("${s} is bound twice", .{key});
+                binds.append(A, .{ .name = key, .form = bound(&eng, arg, key, args[i + 2]) }) catch die("out of memory", .{});
                 i += 2;
             } else {
                 die("unknown option {s} (see sedn --help)", .{arg});
@@ -295,37 +431,38 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else if (i == 1 and mem.eql(u8, arg, "hook")) {
             const input = readFd(0) catch die("stdin: read failed", .{});
             return hook.run(A, input);
-        } else if (program == null and !checking) {
-            program = arg;
         } else {
-            files.append(A, if (mem.eql(u8, arg, "-")) null else arg) catch die("out of memory", .{});
+            words.append(A, arg) catch die("out of memory", .{});
         }
     }
+    const named = checking or program_file != null;
+    if (!named and words.items.len == 0) {
+        _ = c.write(2, usage.ptr, usage.len);
+        return 2;
+    }
+    var files: std.ArrayList(?[:0]const u8) = .empty;
+    for (words.items[if (named) 0 else 1..]) |w|
+        files.append(A, if (mem.eql(u8, w, "-")) null else w) catch die("out of memory", .{});
     if (files.items.len == 0) files.append(A, null) catch die("out of memory", .{});
     if (checking) return check(files.items);
 
-    const text = program orelse {
-        _ = c.write(2, usage.ptr, usage.len);
-        return 2;
-    };
+    const text = if (program_file) |f| readInput(f) catch |e| die("{s}: {s}", .{ f, why(e) }) else words.items[0];
     const prog = eng.compile(text, binds.items) catch |e| switch (e) {
         error.Fail => die("{s}", .{eng.msg}),
         else => die("program: {t}", .{e}),
     };
     if (in_place and prog.narrows) die("-i with get-in or view would replace the file with what it selects; drop one of them", .{});
 
+    if (in_place) {
+        editFiles(&eng, prog, files.items);
+        return 0;
+    }
+
     var selected: usize = 0;
     var stdout: engine_mod.Out = .{};
     for (files.items) |f| {
-        if (in_place and f == null) die("-i takes files, not stdin", .{});
-        const src = readInput(f, in_place);
-        var out: engine_mod.Out = .{};
-        selected += eng.process(prog, src, if (in_place) &out else &stdout, raw) catch |e| switch (e) {
-            error.Fail => die("{s}: {s}", .{ name(f), eng.msg }),
-            error.Syntax => die("{s}:{s}", .{ name(f), doc_mod.describe(A, src, false) orelse " a prefix has no form to apply to" }),
-            error.OutOfMemory => die("out of memory", .{}),
-        };
-        if (in_place and !sameBytes(out.parts.items, src)) writeFile(f.?, out.parts.items);
+        const src = readInput(f) catch |e| die("{s}: {s}", .{ name(f), why(e) });
+        selected += process(&eng, prog, f, src, &stdout, raw);
     }
     writeParts(1, stdout.parts.items) catch |e| switch (e) {
         error.OutOfMemory => die("out of memory", .{}),
