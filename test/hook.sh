@@ -114,6 +114,9 @@ call "a token becomes a comment" deny "[1 'x\n 2]\n" Edit '{"old_string":" 2]","
 call "a comment becomes a token" deny "['x ;1\n]\n" Edit '{"old_string":";1","new_string":"1"}'
 call "a #! comment beside a character the lexer rejects" deny '[é #!a\n 1]\n' Edit '{"old_string":"#!a","new_string":"#!b"}'
 call "a space splits a non-ASCII symbol" deny '[aé]\n' Edit '{"old_string":"aé","new_string":"a é"}'
+call "a blank after a #_ inside a non-ASCII symbol" deny '[é#_x 1]\n' Edit '{"old_string":"#_x","new_string":"#_ x"}'
+call "and one taken away there" deny '[é#_ x 1]\n' Edit '{"old_string":"#_ x","new_string":"#_x"}'
+call "a blank after a #_ of its own beside one" allow '[é #_x 1]\n' Edit '{"old_string":"#_x","new_string":"#_ x"}'
 call "a space splits a symbol with a colon" deny '[test:jvm 1]\n' Edit '{"old_string":"test:jvm","new_string":"test :jvm"}'
 call "a no-break space is not whitespace" deny '[é 1]\n' Edit '{"old_string":"é 1","new_string":"é 1"}'
 
