@@ -220,13 +220,14 @@
 (defn reader-limit
   "Why clz-reader may read s otherwise than clojure.edn, by a limit that README names or that is
   filed there, or nil: a colon inside a token, a token that is not ASCII, a character literal that
-  runs into what follows it."
+  runs into what follows it or touches what stands before it."
   [s]
   (let [colon? (fn [^String t] (str/includes? (subs t (min (count t) (if (str/starts-with? t "#:") 2 1))) ":"))]
     (some (fn [{:keys [k t next]}]
             (case k
               :atom (cond (re-find #"[^\x00-\x7f]" t) :a-token-outside-ASCII
-                          (colon? t) :a-colon-inside-a-token)
+                          (colon? t) :a-colon-inside-a-token
+                          (= \\ next) :a-character-that-touches-a-token)
               :char (cond (re-find #"[^\x00-\x7f]" t) :a-token-outside-ASCII
                           (#{\; \" \\ \^} next) :a-character-that-runs-on)
               nil))

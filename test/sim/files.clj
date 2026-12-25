@@ -296,7 +296,10 @@
             (let [out (map (fn [t]
                              (if (= "" old_string)
                                (if (str/blank? (str t)) #{new_string} :unsaid)
-                               (if (nil? t) :absent (replace-in (unix t) (unix old_string) (unix new_string) (contains? #{true "true"} replace_all)))))
+                               (if (nil? t) :absent
+                                   ;; whether CR LF in new_string is read as LF is not said: either may be left
+                                   (let [go #(replace-in (unix t) (unix old_string) % (contains? #{true "true"} replace_all)) a (go new_string) b (go (unix new_string))]
+                                     (if (set? a) (into a b) a)))))
                            ts)]
               (cond (some #{:unsaid} out) (reduced :unsaid)
                     (every? #{:absent} out) (reduced :absent)
@@ -366,7 +369,7 @@
                                 [(fail :hook-json (pr-str broken-json) "no decision, or a well-formed one" (:out res))])
                   (and (= :deny got) (not (string? reason))) [(fail :hook-reason at "a reason that is a string" (:out res))]
                   (= :unsaid want) nil
-                  (not= want got) [(fail :hook-decision at want [got reason])]
+                  (not= want got) (let [f (fail :hook-decision at want [got reason])] [(assoc f :name (docs/attribute {:doc (str/join "\n" texts)} f))])
                   (= :none got) nil
                   (and (not-any? edn? afters) (not (re-find #"\(\d+:\d+: " reason))) [(fail :hook-position at "the position" reason)]
                   (and (every? edn? afters) (not (str/includes? reason "sedn -i"))) [(fail :hook-commands at "the sedn commands" reason)])

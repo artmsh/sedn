@@ -119,7 +119,7 @@
   [cur op bind r]
   (let [doc (e/parse cur) forms (mapv #(e/value cur % :sim/src) (e/forms doc))
         m (predict forms (read-ops op bind :sim/prog))
-        fs (judge-run m r (str cur op))
+        fs (judge-run m r (str cur " " op " " (second bind)))
         ok? (and (empty? fs) (= :ok (:status m)) (= 0 (:exit r)))]
     (when model/*seen*
       (swap! model/*seen* update
@@ -154,7 +154,7 @@
           whole (apply sedn doc (concat bargs [prog]))
           m (predict (e/values doc) (read-ops prog bind nil))
           file (io/file *dir* "f.edn") pfile (io/file *dir* "prog")]
-      (add :program (judge-run m whole (str doc prog)))
+      (add :program (judge-run m whole (str doc " " prog " " (second bind))))
       (when (and (selects? (last ops)) (= 0 (:exit whole)) (= :ok (:status m)) (empty? @out))
         (let [r (apply sedn doc (concat bargs ["-r" prog]))
               text (loop [vs (:forms m) ns (e/forms (e/parse (:out whole))) s ""]
@@ -194,7 +194,7 @@
             (cond
               (= 0 (:exit r)) (recur (:out r) more (inc i))
               (and (= 2 (:exit r)) (= 0 (:exit whole)) (not-any? selects? ops) (not= :unsaid (:status m1))
-                   (not (e/reader-limit (str doc prog))))
+                   (not (e/reader-limit (str doc " " prog))))
               (add :steps [[:steps-differ (str "exit 2 at op " i) (:out whole)]])))))
       @out))))
 
@@ -206,13 +206,17 @@
 ;; --- names for failures
 
 (def open-gaps
-  "Gaps that are ruled on and not fixed yet, each with a look at a failure and the text of its
-  case. A named failure still fails the run."
-  [[:SIM-9 "a colon inside a token splits it in two" (fn [_ text] (= :a-colon-inside-a-token (e/reader-limit text)))]
-   [:SIM-17 "a character literal takes a ; or \" that follows it into the token" (fn [_ text] (= :a-character-that-runs-on (e/reader-limit text)))]
-   [:SIM-23 "conj of nil onto a map is an error" (fn [f text] (and (#{:exit :steps-differ} (:class f)) (str/includes? (str (:got f)) "conj onto a map") (re-find #"\bnil\b" text)))]
-   [:SIM-6 "str of a character gives its spelling" (fn [f text] (and (#{:value :order} (:class f)) (re-find #"\bstr\b" text) (str/includes? text "\\")))]
-   [:SIM-5 "sort does not put integers and floats together" (fn [f text] (and (#{:order :value} (:class f)) (re-find #"\bsort\b" text) (re-find #"\d[.eE]" text)))]])
+  "Gaps of sim-gaps.md that are not ruled on or not fixed yet, each with a look at a failure and
+  the text of its case. A failure with a name still fails the run."
+  [[:SIM-35 "after an earlier op on the same line an entry is indented otherwise than in a run of its own"
+    (fn [f _] (and (= :steps-differ (:class f)) (not (str/starts-with? (str (:want f)) "exit"))
+                   (= (str/replace (:want f) " " "") (str/replace (str (:got f)) " " ""))))]
+   [:SIM-36 "two equal keys or members under a tag pass --check"
+    (fn [f text] (and (= [:check-accepts "Duplicate key"] (:class f)) (re-find #"#[a-z]" text)))]
+   [:SIM-37 "the blank before a trailing comma goes when an entry is added after it"
+    (fn [f text] (and (= :added-separator (:class f)) (re-find #"[ \t],\s*(\r?\n)?\s*[)\]}]" text)))]
+   [:SIM-38 "the hook denies a change of whitespace alone before a ^"
+    (fn [f text] (and (= :hook-decision (:class f)) (= :none (:want f)) (re-find #"[^\s,()\[\]{}\";\\^]\^" text)))]])
 
 (defn attribute "The open gap that shows in failure f of case c, or nil." [c f]
   (let [text (str/join " " (concat [(:doc c)] (:ops c) [(second (:bind c))]))]
@@ -364,7 +368,7 @@
   (binding [*cache* (atom {})]
     (doall (for [f (judge-text {:broken s :ops nil}) :when (vector? (:class f))
                  :let [[c2 f2] (shrink-broken {:broken s} f)]]
-             (if-let [l (limit-of (:broken c2) f2)] (do (excuse! l) :limit) (assoc f2 :c c2))))))
+             (if-let [l (limit-of (:broken c2) f2)] (do (excuse! l) :limit) (assoc f2 :c c2 :name (attribute {:doc (:broken c2)} f2)))))))
 
 (defn judge-broken
   "The failures on a document with a few characters changed, each with the shortest text. Those a
@@ -375,5 +379,5 @@
                  (let [[c2 f2] (shrink-broken c f)]
                    (if-let [l (limit-of (:broken c2) f2)]
                      (excuse! l)
-                     (assoc f2 :c (assoc c2 :ops (when (= (:broken c2) (:broken c)) (:ops c)))))))
+                     (assoc f2 :c (assoc c2 :ops (when (= (:broken c2) (:broken c)) (:ops c))) :name (attribute {:doc (:broken c2)} f2)))))
                (judge-text c)))))
