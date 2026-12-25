@@ -100,6 +100,7 @@ An agent's string replace does not know where a form ends. The owner asked for s
 
 - … run every test with `zig build test`, in order to check a change in seconds: 43 unit tests, two property tests that set, remove and extend at every path of two real files, and 59 end-to-end checks of the built binary. † (readme Development; `fea3464`, `aea998b`)
 - … have a move of `main` build and install the release binary at `~/.local/bin/sedn`, in order that the hook runs what is on `main`. A fresh clone must set `core.hooksPath` first. ("install release-hook", session 11-30; `a779442` → `51dcffb`; dk 1032)
+- … have `main` refuse a commit that fails lint, a test or the release build, in whatever way it is moved, in order that a broken binary is never installed as the hook. The gate is a local git hook that each clone installs with `tools/install-gate.sh`; it guards against mistakes, not intent. (readme Merge gate; dk 2195)
 - … build from GitHub alone, in order that someone outside can: clz-reader is pinned there by commit and hash. sedn is not on fg.jo. (readme Development; `0232bbc`; "remove sedn from fg.jo", session 12-07)
 
 ## Behaviour no document promises

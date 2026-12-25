@@ -4,7 +4,7 @@ What a tester can pass or fail, one behaviour a row, in the order of [features.m
 
 **Risk** is the harm of a defect: high loses or corrupts data, lets the hook pass a bad edit, or crashes. **Layer** is the cheapest one that can fail: `unit` is `src/engine_test.zig` or a table there, `property` a property test, `e2e` is `test/e2e.sh` or another test of the built binary, `by hand` is not automated.
 
-**Covered by** names tests by their exact title, u`title` for a `test` in `src/*.zig` and e`title` for a check in `test/*.sh`, so a rename can be found by searching for it. `part:` says what the named tests leave out; `none` means no test would fail. The column shows `main` at `fca26b0`.
+**Covered by** names tests by their exact title, u`title` for a `test` in `src/*.zig` and e`title` for a check in `test/*.sh` or `tools/gate-test.sh`, so a rename can be found by searching for it. `part:` says what the named tests leave out; `none` means no test would fail. The column shows `main` at `fca26b0`, and the merge gate for D-2 to D-5.
 
 Letters and numbers of an ID have no meaning and are never used again; IDs that are gone are listed at the end.
 
@@ -163,8 +163,10 @@ Letters and numbers of an ID have no meaning and are never used again; IDs that 
 | C-62 | every example of --help, README and GUIDE, and every command in the hook's deny text, run on a file it fits | works as described; README's output blocks are reproduced byte for byte | med | e2e | none |
 | C-63 | options, ops, lenses, functions, predicates and exit codes named in --help, README, GUIDE and the hook text against those the program takes | the sets are equal; GUIDE names every option | med | unit | none |
 | D-1 | `zig build test` with one failing unit test, property or end-to-end check | exit status is not 0 | med | by hand | none |
-| D-2 | main moves with changed sources, with changed documents only, and to a commit that does not build | the new binary is installed; nothing is built; the old binary stays and the failure is reported | high | e2e | none |
+| D-2 | main moves with changed sources, with changed documents only, and to a commit that does not build | the new binary is installed; nothing is built; the old binary stays and the failure is reported | high | e2e | part: no failed build, no change of documents only. e`the release install starts once for each real move`, e`the release install installs main's binary` |
 | D-3 | a fresh clone with an empty Zig cache and no access to fg.jo | `zig build` fetches clz-reader from GitHub by the pinned hash and succeeds | med | by hand | none |
+| D-4 | `main` moved by commit, merge, fast-forward, pull, reset, rebase, cherry-pick, branch -f, fetch, push and update-ref, with and without --no-verify, to a passing and a failing commit; deleted, renamed onto; a branch that weakens the gate | a failing commit is refused and says how to go back; a passing one gets in, its files tested once; deletion and renaming are refused; `main`'s own checks judge the branch | high | e2e | e`the same files are tested once`, e`main is not deleted`, e`a branch is not renamed onto main`, e`nor by emptying the checks`, and one check per way to move in `each_move` |
+| D-5 | `tools/gate.sh` with one failing check at a time: format, shellcheck, a build step, the release build, a script against the release binary; a check that reports no test; a test block in no binary | exit 1, that check named and no other | high | e2e | e`zig fmt alone refuses`, e`a shellcheck warning alone refuses`, e`a failing test step alone refuses`, e`a failing release build alone refuses`, e`a test that fails with the release binary alone refuses`, e`zero tests refuse`, e`a test no binary has refuses` |
 
 ## IDs that are gone
 
