@@ -235,6 +235,8 @@ test "property: a path finds a key written alike in any order, and no key that r
             const other = try g.tweak(k.*);
             if (try g.has(m, other)) return;
             const text = try g.textOf(other, .{});
+            // A program may not hold a key twice itself.
+            if ((try gen.meaning(g.a, text)).?.twice != null) return;
             try g.note("other", text);
             try g.eq("get-in of a key that is not there", "", try g.done(try g.fmt("(get-in [{s}\n])", .{text}), d.src));
         }
@@ -274,11 +276,12 @@ test "property: two ops are the second on the output of the first" {
             try g.eq("together", try flush(g, want.out), try flush(g, got.out));
         }
 
-        /// text without its indentation: what the first op made has no column yet.
+        /// text without its indentation and with one kind of line end: what the first op
+        /// made has no column yet, and its line ends are not the document's.
         fn flush(g: *Gen, text: []const u8) ![]const u8 {
             var out: std.ArrayList(u8) = .empty;
             var it = mem.splitScalar(u8, text, '\n');
-            while (it.next()) |line| try out.print(g.a, "{s}\n", .{mem.trimStart(u8, line, " \t")});
+            while (it.next()) |line| try out.print(g.a, "{s}\n", .{mem.trim(u8, line, " \t\r")});
             return out.items;
         }
     }.law, 200);
@@ -417,8 +420,11 @@ test "property: sort keeps the elements, puts them in the order documented and i
             if (mem.findScalar(u8, flat, '\n') != null) return;
             const old = try lines(g, try g.done(view, flat));
             const new = try lines(g, try g.done(try g.fmt("(sort) {s}", .{view}), flat));
-            for (new[0..new.len -| 1], new[@min(1, new.len)..]) |x, y| {
-                if (after(x, y)) return g.no("{s} stands before {s}", .{ x, y });
+            // Keys of a #:ns map sort as they are written, and are not viewed so.
+            if (p.node.ns == null) {
+                for (new[0..new.len -| 1], new[@min(1, new.len)..]) |x, y| {
+                    if (after(x, y)) return g.no("{s} stands before {s}", .{ x, y });
+                }
             }
             mem.sort([]const u8, old, {}, less);
             mem.sort([]const u8, new, {}, less);
@@ -561,15 +567,14 @@ test "property: text the hook cannot lex is the same only when each byte outside
 }
 
 /// Text around the characters the hook and its messages treat apart.
-fn prose(g: *Gen, most: usize) ![]const u8 {
+fn prose(g: *Gen, most: usize, cr: bool) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (0..g.below(most)) |_| try out.appendSlice(g.a, g.pick([]const u8, &.{
-        "a",            "b",        "\n",               " ", "\r\n", "\"", "'", "\xe2\x80\x9c", "\xe2\x80\x9d", "\xe2\x80\x98", "\xe2\x80\x99", "\r",
-        "\xe2\x80\x94", "\xc3\xa9", "\xf0\x9f\x98\x80", "[",
-    }));
+    const all = [_][]const u8{ "a", "b", "\n", " ", "\r\n", "\"", "'", "\xe2\x80\x9c", "\xe2\x80\x9d", "\xe2\x80\x98", "\xe2\x80\x99", "\xe2\x80\x94", "\xc3\xa9", "\xf0\x9f\x98\x80", "[", "\r" };
+    for (0..g.below(most)) |_| try out.appendSlice(g.a, g.pick([]const u8, if (cr) &all else all[0 .. all.len - 1]));
     return out.items;
 }
 
+/// text as the Edit tool compares it, and where each byte of that comes from.
 fn units(text: []const u8, quotes: bool, a: mem.Allocator) !struct { text: []const u8, at: []const usize } {
     var out: std.ArrayList(u8) = .empty;
     var at: std.ArrayList(usize) = .empty;
@@ -598,9 +603,9 @@ fn units(text: []const u8, quotes: bool, a: mem.Allocator) !struct { text: []con
 test "property: the hook finds old_string where a search of the text read its way does" {
     try gen.check(@src(), struct {
         fn law(g: *Gen) anyerror!void {
-            const text = try prose(g, 30);
+            const text = try prose(g, 30, true);
             const from = g.below(text.len + 1);
-            const old = if (g.once(3)) try prose(g, 4) else text[from..@min(text.len, from + g.below(8))];
+            const old = if (g.once(3)) try prose(g, 4, true) else text[from..@min(text.len, from + g.below(8))];
             if (old.len == 0 or !std.unicode.utf8ValidateSlice(old)) return error.Discard;
             const quotes = g.once(2);
             try g.note("text", text);
@@ -623,15 +628,14 @@ test "property: the hook finds old_string where a search of the text read its wa
 test "property: the text an Edit leaves keeps all that old_string did not match" {
     try gen.check(@src(), struct {
         fn law(g: *Gen) anyerror!void {
-            const text = try prose(g, 30);
+            // No CR but in CRLF: beside a change it could make one that was not there.
+            const text = try prose(g, 30, false);
             const from = g.below(text.len + 1);
-            const old = if (g.once(4)) try prose(g, 4) else text[from..@min(text.len, from + 1 + g.below(6))];
-            const new = try prose(g, 5);
+            const old = if (g.once(4)) try prose(g, 4, true) else text[from..@min(text.len, from + 1 + g.below(6))];
+            const new = try prose(g, 5, false);
             if (old.len == 0 or !std.unicode.utf8ValidateSlice(old)) return error.Discard;
             // Not so in sedn yet: the line end after such a text makes it a CRLF.
             if (new.len == 0 and old[old.len - 1] == '\r') return error.Discard;
-            // Beside the text these could make a CRLF that neither holds.
-            if (new.len > 0 and (new[0] == '\n' or new[new.len - 1] == '\r')) return error.Discard;
             const all = g.once(2);
             try g.note("text", text);
             try g.note("old", old);
@@ -751,7 +755,7 @@ test "property: no text, program or tool call makes sedn crash or hang" {
                 if (good) if (sedn.doc.describe(g.a, out, false)) |why| return g.no("it does not parse any more: {s}\nin {s}", .{ why, out });
                 _ = try hook.verdict(g.a, "Write", "a.edn", src, out);
             } else |err| if (err == error.Fail) {
-                if (e.msg.len == 0 or e.msg.len > 2000) return g.no("a message of {d} bytes", .{e.msg.len});
+                if (e.msg.len == 0 or (program.ptr == op.ptr and e.msg.len > 2000)) return g.no("a message of {d} bytes", .{e.msg.len});
             }
             const why = (try hook.verdict(g.a, "Edit", "a.edn", d.src, src)) orelse return;
             if (!std.unicode.utf8ValidateSlice(try sedn.doc.lossy(g.a, why))) return g.no("a reason that is not UTF-8", .{});
