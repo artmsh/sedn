@@ -169,7 +169,7 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
 - What is valid EDN is decided by clz-reader, which differs from Clojure in places. It rejects
   symbols, keywords, tags and character literals outside ASCII (`:café`; strings and comments may
   hold any character), so an edit refuses a file that holds one, and the hook lets only its
-  comments and whitespace change. It splits a symbol or keyword at an inner colon, so `--check`
+  comments and whitespace change. It rejects a blank after `##` (`## Inf`). It splits a symbol or keyword at an inner colon, so `--check`
   finds an odd map in `{test:jvm 1}`, runs a character on over a comment (`\a;why`) and a number
   over a `#` (`1#{2}`); an op refuses to work in a collection that holds such a token and leaves it
   as it is elsewhere. `--check` misses some duplicates: `1` beside `1N`, `[1]` beside `(1)`, two maps
@@ -191,11 +191,23 @@ all passed
 
 It runs the unit tests, two property tests over real files (for every path: set, remove and
 extend there, then check that the result parses, reads back, and differs from the input by
-exactly the tokens the op is about) and six scripts against the built binary: `test/e2e.sh` for
+exactly the tokens the op is about), the laws of `src/property_test.zig` on random documents and
+programs, and six scripts against the built binary: `test/e2e.sh` for
 programs, `test/files.sh` for the command line and `-i`, `test/hook.sh` for the Claude Code hook,
 `test/edn.sh` for `--check` against the verdicts of `clojure.edn` in `test/edn-table.txt`,
 `test/large.sh` for documents over 1 MiB and writes cut short, `test/docs.sh` for the examples and
 names in the documents. A new `test/*.sh` is picked up by its name; it gets the binary as its argument.
+
+```sh
+zig build property               # the laws alone
+zig build sim                    # random edits, files and hook calls beside a model of the guide (babashka)
+SEDN_PROP_SEED=7 SEDN_PROP_ITERATIONS=6000 zig build property
+SIM_SEED=7 SIM_COUNT=1000 zig build sim
+```
+
+Both use a fixed seed unless told otherwise and print the smallest failing case with the seed that
+repeats it. The gate runs the simulator too. `SIM_DISK=1` adds a full disk, on a small image that it mounts.
+
 [clz-reader](https://github.com/artmsh/clz-reader) is pinned by URL and hash in `build.zig.zon`;
 sedn uses its token tape and bracket-pair table and builds no syntax tree
 ([how it works](docs/GUIDE.md#how-it-works)).
