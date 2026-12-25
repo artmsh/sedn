@@ -191,7 +191,7 @@ exactly the tokens the op is about) and six scripts against the built binary: `t
 programs, `test/files.sh` for the command line and `-i`, `test/hook.sh` for the Claude Code hook,
 `test/edn.sh` for `--check` against the verdicts of `clojure.edn` in `test/edn-table.txt`,
 `test/large.sh` for documents over 1 MiB and writes cut short, `test/docs.sh` for the examples and
-names in the documents.
+names in the documents. A new `test/*.sh` is picked up by its name; it gets the binary as its argument.
 [clz-reader](https://github.com/artmsh/clz-reader) is pinned by URL and hash in `build.zig.zon`;
 sedn uses its token tape and bracket-pair table and builds no syntax tree
 ([how it works](docs/GUIDE.md#how-it-works)).
@@ -228,7 +228,9 @@ to the absolute path of `.git/hooks` and puts a stub there that runs the `hooks/
 branch a worktree has checked out. When a move is done, the same hook builds and installs the release
 binary ([`hooks/install-release`](hooks/install-release)). Do not run release-install-hook's
 `ensure --apply` in this repository: it replaces the hook with its template and resets `core.hooksPath`,
-which removes the gate (dk 2140). `tools/install-gate.sh --check` fails when that has happened.
+which removes the gate (dk 2140). `tools/install-gate.sh --check` fails when that has happened. Deleting
+`.git/gate` costs the recorded passes and the copy of the gate for a `main` that has none;
+`tools/install-gate.sh` makes the copy again.
 
 A local hook guards against mistakes and not against intent: `git -c core.hooksPath=/dev/null …` goes past
 it, as does `git branch -C BRANCH main`, for which git runs no hook.
