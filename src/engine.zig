@@ -2550,7 +2550,7 @@ pub const Engine = struct {
             _ = try self.run(prog, .none, &outs);
             if (outs.items.len > 0 and outs.items[0] != .none) {
                 try t.items.append(self.a, .{
-                    .gap = if (openComment(t.tail)) try self.cat(&.{ t.tail, self.lineEnd(t) }) else t.tail,
+                    .gap = if (openComment(t.tail)) try self.cat(&.{ t.tail, self.lineEnd(t) }) else if (t.tail.len == 0 and t.items.items.len > 0) " " else t.tail,
                     .form = outs.items[0],
                 });
                 t.tail = self.lineEnd(t);
