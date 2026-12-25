@@ -182,7 +182,10 @@ pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
     for (ta.tags, 0..) |tag, i| {
         if (!std.mem.eql(u8, a[ta.starts[i]..ta.ends[i]], b[tb.starts[i]..tb.ends[i]])) return false;
         if (overruns(tag, a[ta.starts[i]..ta.ends[i]])) return false;
-        if (i == 0 or tag == .eof or !joins(ta.tags[i - 1], tag)) continue;
+        if (i == 0 or tag == .eof) continue;
+        // é#_x is one symbol to Clojure: this #_ discards nothing.
+        if (tag == .hash_discard and ta.tags[i - 1] == .err and ta.starts[i] == ta.ends[i - 1]) return false;
+        if (!joins(ta.tags[i - 1], tag)) continue;
         if ((ta.starts[i] == ta.ends[i - 1]) != (tb.starts[i] == tb.ends[i - 1])) return false;
     }
     return true;
