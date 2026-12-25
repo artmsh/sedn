@@ -730,6 +730,13 @@ pub const Engine = struct {
     /// Fails when the lexer cut an atom of it wrong, for then this collection has
     /// other children than the ones seen here. O(tokens outside its brackets).
     fn childEnd(self: *Engine, d: *const Doc, i: u32) Error!u32 {
+        // Nearly every child is a bare collection or one token.
+        switch (d.tags[i]) {
+            .lparen, .lbracket, .lbrace, .hash_set, .hash_fn => return d.pairs[i] + 1,
+            .string => return i + 1,
+            .symbol, .keyword, .integer, .float, .kw_nil, .kw_true, .kw_false => if (d.ends[i] != d.starts[i + 1]) return i + 1,
+            else => {},
+        }
         const end = try d.skip(i, 1);
         var k = i;
         while (k < end) switch (d.tags[k]) {
