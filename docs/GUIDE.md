@@ -154,7 +154,9 @@ regular file.
 
 With several files `-i` reads and computes them all and writes all the temporary files before it
 renames the first, so an error in one leaves every file as it was. If a rename fails, the message
-names the files already written. The same file named twice, also through a link, is an error.
+names the files already written. The same file named twice, also through a link, is an error. So is a
+new file whose name is taken by the time it is put in place, by another program or by a second
+spelling of it on the command line (`New.edn` and `new.edn` on most Macs).
 
 `sedn --check FILE...` parses each file as strict EDN and exits 1 with `FILE:LINE:COL: message`
 for one that is not (unbalanced brackets, an odd map, a duplicate key, Clojure-only syntax). A file
@@ -189,12 +191,16 @@ behind. The first of these rules that holds decides:
 - otherwise denied, with the sedn commands that make such a change.
 
 The text is the one the Edit tool of Claude Code 2.1.358 was seen to leave, which is not always
-`old_string` replaced by `new_string`: it reads CRLF as LF, lets straight quotes match curly ones and
-then writes curly ones, takes a line end away with a deleted text, and writes the whole file when
-`old_string` is empty and the file is missing or blank. A later version can differ. Where the tool
-may write either kind of quote, the call is denied if either text breaks a rule. An `old_string` that
-is not in the file gets no decision, since the tool refuses it, and neither does input that sedn
-cannot read.
+`old_string` replaced by `new_string`: it reads CRLF as LF, turns the CRLF that ends the last changed
+line into LF, lets straight quotes match curly ones and then writes curly ones, takes a line end away
+with a deleted text, and writes the whole file when `old_string` is empty and the file is missing or
+blank. A later version can differ. Where the tool may write either kind of quote, the call is denied
+if either text breaks a rule. An `old_string` that is not in the file gets no decision, since the tool
+refuses it, and neither does input that sedn cannot read. As in the tools, white space at the ends of
+`file_path` does not count.
+
+In a file with a character literal that runs into a comment or a string (`\a;why`), which sedn's lexer
+reads as one token, the first rule never holds. A space after the character helps.
 
 In Claude Code's `settings.json`:
 
@@ -218,8 +224,9 @@ It does not see edits made from the shell (`sed -i`, a redirect).
 - `-i` puts a new file in the place of the old one: hard links part, extended attributes are lost,
   and a read-only file is replaced if its directory is writable.
 - There is no lock: of two `-i` runs on one file at once, one edit can be lost.
-- A run that is killed can leave its temporary file, `.sedn-PID-N.tmp`, beside the file it was
-  writing. It is safe to delete.
+- A run that is killed can leave temporary files, `.sedn-PID-N.tmp`, one beside each file it was
+  going to replace; they are safe to delete. With several files it can also leave some replaced and
+  the others as they were, with no message that says which.
 - A file of 2 GiB or more is refused.
 - A byte order mark is a syntax error.
 - The column in a message counts bytes.

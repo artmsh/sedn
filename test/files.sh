@@ -161,6 +161,15 @@ if command -v chflags >/dev/null; then
 fi
 abc; run -i "$put" a.edn b.edn c.edn; eq "-i on three files" '0:{:a 1 :n 1}{:a 1 :n 1}{:a 1 :n 1}' "$rc:$(cat a.edn b.edn c.edn)"
 
+mkdir many; for i in {1..1100}; do printf '{:a 1}' >many/$i.edn; done
+run -i "$put" many/*.edn; eq "-i on 1100 files of one directory" "0::1100" "$rc:$err:$(cat many/*.edn | grep -o ':n 1' | grep -c .)"
+eq "-i on 1100 files leaves nothing else" '' "$(leftovers many)"; rm -rf many
+printf x >case.txt
+if [ -e CASE.txt ]; then
+  run -i "$put" Two.edn two.edn; eq "-i on two spellings of one new file: exit 2" 2 $rc; says "-i on two spellings: the second is named" 'two.edn: '
+  eq "-i on two spellings leaves nothing else" '' "$(leftovers .)"
+fi
+
 # --- links
 mkdir real; ln -s real/t.edn l1; ln -s l1 l2; ln -s "$dir/l2" sub/l3; ln -s real rd
 for l in l1 l2 sub/l3 rd/t.edn; do

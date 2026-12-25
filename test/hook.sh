@@ -42,6 +42,14 @@ call "CRLF in old_string too" deny '{:a 1\r\n :b 2}\r\n' Edit '{"old_string":"{:
 call "mixed line ends, replace_all takes both kinds" deny ';; a\n;; b\n{:a 1} ; a\r\n;; b 1\r\n' Edit '{"old_string":" a\n;; b","new_string":" a\n","replace_all":true}'
 call "MultiEdit on a CRLF file" deny '{:a 1\r\n :b 2}\r\n' MultiEdit '{"edits":[{"old_string":"1\n :b","new_string":"9\n :b"}]}'
 
+# --- the CR of the line end after the new text goes, blanks before it or not
+call "the line end in a string after the new text loses its CR" deny '{:s "x\r\ny" :a 1\r\n}\r\n' Edit '{"old_string":"{:s \"x","new_string":"{:s  \"x"}'
+call "the same with blanks before the line end" deny '{:s "x \t\r\ny"}\r\n' Edit '{"old_string":"{:s \"x","new_string":"{:s  \"x"}'
+call "the same after each match" deny '{:s "x"\n :s "x\r\ny"}\r\n' Edit '{"old_string":":s \"x","new_string":":s  \"x","replace_all":true}'
+call "a line end further on keeps its CR" allow '{:s "x z\r\ny"}\r\n' Edit '{"old_string":"{:s \"x","new_string":"{:s  \"x"}'
+call "whole lines leave the next line end alone" allow '{:s "x\n\r\ny"}\r\n' Edit '{"old_string":"{:s \"x\n","new_string":"{:s  \"x\n"}'
+call "a changed comment on a CRLF line" allow '{:a 1 ; b \r\n}\r\n' Edit '{"old_string":"; b","new_string":"; c"}'
+
 # --- straight quotes find curly ones
 call "straight quotes for curly ones, the string breaks" deny '{:a "say “hi”"}\n' Edit '{"old_string":"say \"hi\"","new_string":"say \"yo\" }"}'
 # shellcheck disable=SC1112 # the curly quote is the point
@@ -51,8 +59,16 @@ call "outer quotes turn curly with the inner ones" deny '{:a "“x”" ; c\n}\n'
 call "an exact match comes first" allow '{:a "“q”"}\n; "q"\n' Edit '{"old_string":"\"q\"","new_string":"\"w\""}'
 call "curly quotes across a CRLF" deny '{:a "“b\r\nc”"}\r\n' Edit '{"old_string":"\"b\nc\"","new_string":"d"}'
 
+# shellcheck disable=SC1112 # the curly quote is the point
+call "only the text with straight quotes changes tokens" deny '{:a "it’s" :b 1}\n' Edit '{"old_string":"it'"'"'s\" :b","new_string":"it'"'"'s\"  :b"}'
+call "only the text with curly quotes breaks" deny '{:a “x”}\n' Edit '{"old_string":"\"x\"","new_string":"\"y\""}'
+# shellcheck disable=SC1112 # the curly quote is the point
+call "a quote after a bracket opens" deny '{:a (‘x)}\n' Edit '{"old_string":"('"'"'x","new_string":"('"'"'y"}'
+# shellcheck disable=SC1112 # the curly quote is the point
+has "the opening quote is the one at fault" 'unexpected ‘)'
+
 # --- an empty old_string writes the file
-for body in - '' '\n' ' \r\n\t'; do
+for body in - '' '\n' ' \r\n\t' '\xc2\xa0\xe2\x80\xa8'; do
   call "empty old_string on $(printf '%q' "$body"), broken text" deny "$body" Edit '{"old_string":"","new_string":"{:a [1}"}'
   call "MultiEdit, the same" deny "$body" MultiEdit '{"edits":[{"old_string":"","new_string":"{:a [1}"}]}'
 done
@@ -96,9 +112,27 @@ call "token, file with an open bracket" deny ';; c\n{:a [1}\n' Edit '{"old_strin
 call "text inside an open string" deny '{:a "x ; c\n}\n' Edit '{"old_string":"; c","new_string":"; d"}'
 call "a token becomes a comment" deny "[1 'x\n 2]\n" Edit '{"old_string":" 2]","new_string":" ;2]"}'
 call "a comment becomes a token" deny "['x ;1\n]\n" Edit '{"old_string":";1","new_string":"1"}'
+call "a #! comment beside a character the lexer rejects" deny '[é #!a\n 1]\n' Edit '{"old_string":"#!a","new_string":"#!b"}'
 call "a space splits a non-ASCII symbol" deny '[aé]\n' Edit '{"old_string":"aé","new_string":"a é"}'
 call "a space splits a symbol with a colon" deny '[test:jvm 1]\n' Edit '{"old_string":"test:jvm","new_string":"test :jvm"}'
 call "a no-break space is not whitespace" deny '[é 1]\n' Edit '{"old_string":"é 1","new_string":"é 1"}'
+
+# --- a character literal ends at ; and ", though the lexer reads on
+call "an entry moves into the comment after a character" deny '{:k \\a;d\n :b 1}\n' Edit '{"old_string":"d\n :b 1","new_string":"d :b 1\n"}'
+call "the same for a named character" deny '[\\space;d\n 1]\n' Edit '{"old_string":"d\n 1","new_string":"d 1\n"}'
+call "a blank in the string after a character" deny '[\\a"x y"]\n' Edit '{"old_string":"x y","new_string":"x  y"}'
+call "a Write that changes nothing in such a file" allow '[\\a;d\n 1]\n' Write '{"content":"[\\a;d\n 1]\n"}'
+call "a comment after a character and a blank may change" allow '[\\; ;d\n 1]\n' Edit '{"old_string":";d","new_string":";e"}'
+
+# --- a prefix reads the same with and without a blank after it
+for pair in '#_ foo 1|#_foo 1' '[#_ :a]|[#_:a]' '^ :a {}|^:a {}' '#_ #_ 1 2|#_#_ 1 2' '#_ ^ :a b 1|#_^:a b 1' '#_ ;c\n1 2|#_1 2'; do
+  a=${pair%|*} b=${pair#*|}
+  call "$a to $b" allow "$a" Write "$(printf '%b' "$b" | jq -Rs '{content:.}')"
+  call "$b to $a" allow "$b" Write "$(printf '%b' "$a" | jq -Rs '{content:.}')"
+done
+for pair in '[1 #_a]|[1#_a]' '[a ^:b c]|[a^:b c]' "' x|'x" '#a b|# a b'; do
+  call "${pair%|*} to ${pair#*|}" deny "${pair%|*}" Write "$(jq -cn --arg c "${pair#*|}" '{content:$c}')"
+done
 
 # --- the rules for structure
 call "a new file" allow - Write '{"content":"{:a 1}\n"}'
@@ -127,9 +161,21 @@ named "a link to an .edn file" deny "$dir/link.edn"
 named "a name that ends in .edn, whatever it links to" deny "$dir/text.edn"
 named "a new file in a missing directory" deny "$dir/no/x.edn"
 named ".edn as the whole name" deny "$dir/.edn"
+for end in ' ' $'\t' $'\n' $'\r\n ' $'\xc2\xa0'; do named "$(printf 'a path that ends in %q' "$end")" deny "$dir/X.EDN$end"; done
+named "a path that begins with a blank" deny " $dir/X.EDN"
+named "a path that ends in /." deny "$dir/X.EDN/."
+named "a path with .. after a file" deny "$dir/x.txt/../X.EDN"
+out=$(echo '{"tool_name":"Write","tool_input":{"file_path":"~/X.EDN","content":"{:a 2}"}}' | HOME=$dir "$sedn" hook | jq -r .hookSpecificOutput.permissionDecision)
+eq "hook: a path from ~ is the file in the home directory" deny "$out"
 named "another extension" none "$dir/x.txt"
 cp "$dir/X.EDN" "$dir/locked.edn"; chmod 0 "$dir/locked.edn"
 named "a file that cannot be read" none "$dir/locked.edn"
+
+# --- a search takes time in proportion to the file
+{ printf '{:a 1}\r\n;'; printf '%0200000d' 0; printf '\n'; } >"$dir/slow.edn"
+old=$(printf '%020000d' 0)
+out=$(jq -cn --arg p "$dir/slow.edn" --arg o "${old}1" '{tool_name: "Edit", tool_input: {file_path: $p, old_string: $o, new_string: "x"}}' | perl -e 'alarm 4; exec @ARGV' "$sedn" hook)
+eq "hook: a long text that nearly matches everywhere" 0: "$?:$out"
 
 # --- JSON as it may come
 u='\u'

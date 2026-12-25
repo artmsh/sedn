@@ -173,20 +173,25 @@ pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
 /// whitespace and comments between them. Holds for texts the lexer rejects parts
 /// of as well: those parts are compared as tokens, and where whitespace beside a
 /// token could make another token of it, both must have it or neither. False when
-/// in doubt. O(a + b).
+/// in doubt, so also with a token the lexer reads wrongly. O(a + b).
 pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
     const ta = reader.tape.Tape.build(arena, a) catch return false;
     const tb = reader.tape.Tape.build(arena, b) catch return false;
     if (!std.mem.eql(Tag, ta.tags, tb.tags)) return false;
-    const rejects = std.mem.findScalar(Tag, ta.tags, .err) != null;
     for (ta.tags, 0..) |tag, i| {
         if (!std.mem.eql(u8, a[ta.starts[i]..ta.ends[i]], b[tb.starts[i]..tb.ends[i]])) return false;
-        const gap_a = a[if (i == 0) 0 else ta.ends[i - 1]..ta.starts[i]];
-        const gap_b = b[if (i == 0) 0 else tb.ends[i - 1]..tb.starts[i]];
-        if (rejects and !(blank(gap_a) and blank(gap_b))) return false;
-        if (i > 0 and tag != .eof and joins(ta.tags[i - 1], tag) and (gap_a.len == 0) != (gap_b.len == 0)) return false;
+        if (swallows(tag, a[ta.starts[i]..ta.ends[i]])) return false;
+        if (i == 0 or tag == .eof or !joins(ta.tags[i - 1], tag)) continue;
+        if ((ta.starts[i] == ta.ends[i - 1]) != (tb.starts[i] == tb.ends[i - 1])) return false;
     }
     return true;
+}
+
+/// Whether the lexer read on where a character literal ends: \a;d is one token to
+/// it, and to Clojure the character \a and a comment.
+pub fn swallows(tag: Tag, text: []const u8) bool {
+    return tag == .character and text.len > 2 and std.mem.findAny(u8, text[2..], ";\"") != null;
 }
 
 /// Whether `next` right after `tag` can read otherwise than with a space between
@@ -195,21 +200,12 @@ fn joins(tag: Tag, next: Tag) bool {
     if (tag == .err or next == .err) return true;
     switch (tag) {
         .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .hash_set, .hash_fn, .string, .regex => return false,
+        // Whatever comes next is a form of its own.
+        .hash_discard, .meta => return false,
         else => {},
     }
     return switch (next) {
         .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .string => false,
         else => true,
     };
-}
-
-/// True when `gap` holds only whitespace, commas and comments.
-fn blank(gap: []const u8) bool {
-    var i: usize = 0;
-    while (i < gap.len) : (i += 1) switch (gap[i]) {
-        ' ', '\t', '\r', '\n', ',' => {},
-        ';' => i = std.mem.findScalarPos(u8, gap, i, '\n') orelse return true,
-        else => return false,
-    };
-    return true;
 }
