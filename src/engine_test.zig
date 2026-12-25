@@ -52,8 +52,10 @@ const Case = struct {
     w: ?[]const u8 = null,
     /// $NAME and the form it is bound to.
     binds: []const [2][]const u8 = &.{},
-    /// The input repeats a key or a member, and so does the result.
-    dup: bool = false,
+    /// The reader refuses the input already, for a key it holds twice or an
+    /// integer literal past 128 bits, and so the result: only its bytes are
+    /// compared.
+    unread: bool = false,
 };
 
 /// Runs every case and reports all that differ, not the first alone.
@@ -68,7 +70,7 @@ fn table(cases: []const Case) !void {
         for (c.binds) |b| try binds.append(a, .{ .name = b[0], .form = try e.atom(b[1]) });
         e.binds = binds.items;
         const got: ?[]const u8 = e.runText(c.p, c.i) catch |err| if (err == error.Fail) null else return err;
-        const why = if (c.dup or got == null) null else doc_mod.describe(a, got.?, false);
+        const why = if (c.unread or got == null) null else doc_mod.describe(a, got.?, false);
         const same = if (c.w) |w| got != null and std.mem.eql(u8, w, got.?) else got == null;
         if (same and why == null) continue;
         bad += 1;
@@ -677,7 +679,7 @@ test "a new key that reads as one already there is refused" {
         .{ .p = "(merge {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 1 :b})", .i = "{0x1 :a}" },
         .{ .p = "(merge {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :a 2})", .i = "{:a 1 :k3 :old}", .w = "{:a 2 :k3 3 :k0 0 :k1 1 :k2 2 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9}" },
         .{ .p = "(merge #:db{:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9})", .i = "#:db{:k3 :old}", .w = "#:db{:k3 3 :k0 0 :k1 1 :k2 2 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9}" },
-        .{ .p = "(assoc-in [+1] :c)", .i = "{1 :a +1 :b}", .w = "{1 :a +1 :c}", .dup = true },
+        .{ .p = "(assoc-in [+1] :c)", .i = "{1 :a +1 :b}", .w = "{1 :a +1 :c}", .unread = true },
     });
 }
 
@@ -692,8 +694,8 @@ test "conj and into add no member the set already holds" {
         .{ .p = "(conj 1/2 \\a)", .i = "#{2/4 \\u0061}", .w = "#{2/4 \\u0061}" },
         .{ .p = "(conj #{+2 1})", .i = "#{#{1 2}}", .w = "#{#{1 2}}" },
         .{ .p = "(into [10 11 12 13 14 15 16 17 18 19 +10 0xB 20])", .i = "#{12 1}", .w = "#{12 1 10 11 13 14 15 16 17 18 19 20}" },
-        .{ .p = "(conj 2)", .i = "#{1 +1}", .w = "#{1 +1 2}", .dup = true },
-        .{ .p = "(into [10 11 12 13 14 15 16 17 18 19])", .i = "#{1 +1}", .w = "#{1 +1 10 11 12 13 14 15 16 17 18 19}", .dup = true },
+        .{ .p = "(conj 2)", .i = "#{1 +1}", .w = "#{1 +1 2}", .unread = true },
+        .{ .p = "(into [10 11 12 13 14 15 16 17 18 19])", .i = "#{1 +1}", .w = "#{1 +1 10 11 12 13 14 15 16 17 18 19}", .unread = true },
     });
 }
 
@@ -711,19 +713,19 @@ test "a program value with a key or a member twice is refused once its names are
 
 test "a key or a member twice in the input passes through when nothing touches it" {
     try table(&.{
-        .{ .p = "(assoc-in [:b] 2)", .i = "{1 :a +1 :c :b 1}", .w = "{1 :a +1 :c :b 2}", .dup = true },
-        .{ .p = "(update [{:id 1}] assoc :x 1)", .i = "#{1 +1 {:id 1}}", .w = "#{1 +1 {:id 1 :x 1}}", .dup = true },
-        .{ .p = "(update (*> all-keys (conditionally #{:b})) (put :c))", .i = "{:a 1 :a 2 :b 3}", .w = "{:a 1 :a 2 :c 3}", .dup = true },
-        .{ .p = "(update [:x] (put :y))", .i = "#{1 +1 :x}", .w = "#{1 +1 :y}", .dup = true },
-        .{ .p = "(update (only string?) str \"x\")", .i = "#{1 +1 :a}", .w = "#{1 +1 :a}", .dup = true },
-        .{ .p = "(update each identity)", .i = "#{1 +1}", .w = "#{1 +1}", .dup = true },
-        .{ .p = "(delete (only nil?))", .i = "#{1 +1 2}", .w = "#{1 +1 2}", .dup = true },
-        .{ .p = "(update (*> all-keys (conditionally string?)) str \"x\")", .i = "{:a 1 :a 2}", .w = "{:a 1 :a 2}", .dup = true },
-        .{ .p = "(update all-values identity)", .i = "{[1] 1 [1] 2}", .w = "{[1] 1 [1] 2}", .dup = true },
-        .{ .p = "(update [:zz] (put 1))", .i = "#{1 +1}", .w = "#{1 +1}", .dup = true },
-        .{ .p = "(update (*> each (conditionally map?) (in [:zz])) inc)", .i = "#{1 +1 {}}", .w = "#{1 +1 {}}", .dup = true },
-        .{ .p = "(delete (*> each [:x]))", .i = "#{1 +1 {:x 1 :y 2}}", .w = "#{1 +1 {:y 2}}", .dup = true },
-        .{ .p = "(update (only #{+1}) (put 2))", .i = "#{1 +1 2}", .w = "#{1 2}", .dup = true },
+        .{ .p = "(assoc-in [:b] 2)", .i = "{1 :a +1 :c :b 1}", .w = "{1 :a +1 :c :b 2}", .unread = true },
+        .{ .p = "(update [{:id 1}] assoc :x 1)", .i = "#{1 +1 {:id 1}}", .w = "#{1 +1 {:id 1 :x 1}}", .unread = true },
+        .{ .p = "(update (*> all-keys (conditionally #{:b})) (put :c))", .i = "{:a 1 :a 2 :b 3}", .w = "{:a 1 :a 2 :c 3}", .unread = true },
+        .{ .p = "(update [:x] (put :y))", .i = "#{1 +1 :x}", .w = "#{1 +1 :y}", .unread = true },
+        .{ .p = "(update (only string?) str \"x\")", .i = "#{1 +1 :a}", .w = "#{1 +1 :a}", .unread = true },
+        .{ .p = "(update each identity)", .i = "#{1 +1}", .w = "#{1 +1}", .unread = true },
+        .{ .p = "(delete (only nil?))", .i = "#{1 +1 2}", .w = "#{1 +1 2}", .unread = true },
+        .{ .p = "(update (*> all-keys (conditionally string?)) str \"x\")", .i = "{:a 1 :a 2}", .w = "{:a 1 :a 2}", .unread = true },
+        .{ .p = "(update all-values identity)", .i = "{[1] 1 [1] 2}", .w = "{[1] 1 [1] 2}", .unread = true },
+        .{ .p = "(update [:zz] (put 1))", .i = "#{1 +1}", .w = "#{1 +1}", .unread = true },
+        .{ .p = "(update (*> each (conditionally map?) (in [:zz])) inc)", .i = "#{1 +1 {}}", .w = "#{1 +1 {}}", .unread = true },
+        .{ .p = "(delete (*> each [:x]))", .i = "#{1 +1 {:x 1 :y 2}}", .w = "#{1 +1 {:y 2}}", .unread = true },
+        .{ .p = "(update (only #{+1}) (put 2))", .i = "#{1 +1 2}", .w = "#{1 2}", .unread = true },
     });
 }
 
@@ -893,10 +895,10 @@ test "lenses: integers by value, whatever their length and base" {
     try table(&.{
         .{ .p = "(view (only integer?))", .i = "[2/1]", .w = "2/1\n" },
         .{ .p = "(view (only int?))", .i = "[9223372036854775808]", .w = "" },
-        .{ .p = "(view (only odd?))", .i = "[0x100000000000000000000000000000000000001]", .w = "0x100000000000000000000000000000000000001\n" },
+        .{ .p = "(view (only odd?))", .i = "[0x100000000000000000000000000000000000001]", .w = "0x100000000000000000000000000000000000001\n", .unread = true },
         .{ .p = "(view (only int?))", .i = "[1 9223372036854775807 -9223372036854775809 0x7FFFFFFFFFFFFFFF 0xFFFFFFFFFFFFFFFF 1N 2/1 3/2]", .w = "1\n9223372036854775807\n0x7FFFFFFFFFFFFFFF\n" },
         .{ .p = "(view (only (every-pred integer? odd?)))", .i = "[3/1 4/2 3/2 7N]", .w = "3/1\n7N\n" },
-        .{ .p = "(view (only even?))", .i = "[0x100000000000000000000000000000000000002 3r11111111111111111111111111111111111111111111111111111111111111111111111111111111111]", .w = "0x100000000000000000000000000000000000002\n" },
+        .{ .p = "(view (only even?))", .i = "[0x100000000000000000000000000000000000002 3r11111111111111111111111111111111111111111111111111111111111111111111111111111111111]", .w = "0x100000000000000000000000000000000000002\n", .unread = true },
         .{ .p = "(view (only zero?))", .i = "[0x000000000000000000000000000000000000000 36rZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ -0xF00000000000000000000000000000000000000]", .w = "0x000000000000000000000000000000000000000\n" },
     });
 }
