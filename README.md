@@ -152,9 +152,8 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
 
 - Builds on macOS only: with Zig 0.17.1 a Linux target fails to compile at the `fstat` calls in
   `src/main.zig`.
-- A path compares forms as written: `1` and `1.0` differ, and so do `10` and `0xA`, and a
-  string and the same string spelled with an escape. Map entries and set members compare in any
-  order. Checks for duplicate keys and set members after a write compare as the reader does.
+- A path compares forms as written, so `10` does not find `0xA`. A write that would leave two keys
+  the reader takes for one is an error ([rules](docs/GUIDE.md#programs)).
 - No op edits comments. Use a text edit for those; the hook lets it through.
 - `sort` moves forms through the existing layout, so a comment stays on its line while the entry
   it described moves away.
@@ -163,7 +162,10 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
 - An edit checks the document for balanced brackets and tokens the lexer rejects, and nothing
   more: an odd map the path does not pass through goes out as it came in. `--check` is the full
   parse.
-- Arithmetic is on decimal integers that fit 64 bits, and floats.
+- Arithmetic is on decimal integers that fit 64 bits, and finite floats; any other number is an
+  error. `sort` puts decimal integers first and orders all other numbers by their text.
+- `1.5M` and `1.50M` count as two keys, though Clojure takes them for one.
+- A path has at most 512 segments.
 
 ## Development
 

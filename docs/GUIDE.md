@@ -22,17 +22,52 @@ several values at once: `*` is every value of a map or every element, and a map 
 `{:id :lint}` is every element of a vector, list or set that is a map holding those entries.
 Metadata and tags are transparent, so a path walks through `^:private {...}` and
 `#profile {...}` as through the map itself, and `:db/host` finds `:host` inside `#:db{...}`,
-as `db/host` finds the symbol key `host`. A write into the members of a set keeps one of the
-members that end up equal.
+as `db/host` finds the symbol key `host`. A path has at most 512 segments, those of nested lenses
+counted.
 
-Functions: `assoc dissoc merge conj into inc dec + - * str not sort keys vals count first last identity`.
-`conj` appends to a vector, adds to a set, prepends to a list, and on nothing makes a vector.
-After a `get-in` the rest of the program works on what it selected, so
+A segment that cannot index the collection it meets, such as a keyword in a vector or the index
+`010`, is an error in the ops above, while a lens names nothing there. A selector or `*` that
+matches nothing changes nothing and is no error. Where the collection is missing, `assoc-in` has
+only the segment to go by and takes a selector as a key: `(assoc-in [:hooks {:id :a} :on] true)`
+on `{}` gives `{:hooks {{:id :a} {:on true}}}`.
+
+A path finds a key or a set member as it is written: `10` does not find `0xA`, nor `"a"` the same
+string spelled with an escape, but the entries of a map or a set used as a key may stand in any
+order. Of a key that the document holds twice a path takes the first. What sedn writes is
+compared as the reader compares, where `1`, `+1`, `1N` and `0x1` are one key and `[1]` equals
+`(1)`. A new key that reads the same as one spelled otherwise is an error, because replacing it
+would be a guess, and a member that the set holds in another spelling is not added again. A write
+into the members of a set keeps one of those that end up equal. Only what the op wrote is
+compared, so a key or a member that was in the document twice passes through.
+
+The functions carry Clojure's names. Their arguments are plain keys, indexes and members: `*` and
+`{:k v}` have their second meaning in a path only, so `(assoc * 1)` and `(dissoc *)` are the way
+to reach the key `*` of a map.
+
+| Function | Effect on the value `it` |
+|---|---|
+| `assoc K V ...`, `dissoc K ...` | Set or remove entries; in a vector or a list K is an index. |
+| `merge MAP ...` | Set the entries of each map. |
+| `conj X ...` | Append to a vector, add to a set, prepend to a list; to a map add a map or a `[key value]` pair. |
+| `into COLL ...` | `conj` of each element; those of a map are its `[key value]` entries. |
+| `inc`, `dec`, `+ N ...`, `- N ...`, `* N ...` | Arithmetic on decimal integers of 64 bits and finite floats. Any other number (`0x10`, `010`, `1/2`, `1N`, `##Inf`) and a result out of range are errors. |
+| `str X ...` | The text of `it` and of each X: strings by their characters, the rest as written. |
+| `sort` | Order the elements, or the entries of a map by key: decimal integers by value, then the rest, strings by their characters and all others by their text. `1/2`, `1.5` and `0x1` are therefore not in numeric order. |
+| `keys`, `vals` | A vector of them; the keys of `#:db{...}` with their namespace. |
+| `count`, `first`, `last` | Of a collection, not of a string. For a map an element is a `[key value]` entry; the first of nothing is `nil`. |
+| `not`, `identity` | As in Clojure. |
+
+On a missing value or `nil`, `conj` and `into` make a vector and `assoc` and `merge` a map; a
+function that has nothing to give for a missing key (`identity`, `first`, `sort`) writes nothing.
+An entry of a `#:db{...}` map keeps its full key wherever it goes. After a `get-in` the rest of the
+program works on what it selected, so
 `(get-in [:deps]) (keys)` prints the dependency names.
 
 `$NAME` in a program stands for a value bound on the command line: `--arg NAME TEXT` binds a
 string, quoted and escaped, and `--edn NAME EDN` binds any form. That keeps shell quoting out of
-the program. `-f FILE` reads the program from a file. `sedn --help` has the full reference.
+the program. It is replaced wherever it stands as a form, under a tag, a quote or metadata too, but
+not inside strings, comments and `#_` forms; a name that is not bound is an error. `-f FILE` reads
+the program from a file. `sedn --help` has the full reference.
 
 ## Lenses
 
@@ -85,13 +120,16 @@ asked again between its paths. A `delete` through it removes what each path name
 anything goes, so `(delete (+> [0] [1]))` removes the first two elements.
 
 An entry focused as a `[key value]` vector is written back as one: a new key renames the entry in
-place, keeping its value and the text around it. When the renames of one traversal leave two keys
-that read the same (as the reader compares them: `1`, `+1` and `0x1` are one key), the program fails rather than merge them as `into` would; a key that a
+place, keeping its value and the text around it. When an op has renamed a key to one that reads the
+same as another, the program fails rather than merge them as `into` would; a key that a
 `#:ns{...}` map cannot spell is an error too. A write that makes two members of a set equal
 keeps the first of them, as `conj` would, and a set member a path names can be replaced through
 a lens (`(update [:old] (put :new))`), which `update-in` refuses. An index from `indexed` cannot
 change. A `delete` whose focus is a whole top-level form, as in `(delete (conditionally {:id
 :old}))` on a file of several forms, removes that form, and the ops after it do not see it.
+
+A member or key nested more than 512 levels deep cannot be compared with others, so writing one
+into a set or as a key of a map is an error; one that was there is left alone.
 
 ## Files
 
@@ -111,9 +149,12 @@ Exit status: 0 done, 1 `get-in` or `view` selected nothing or `--check` found a 
 
 A new entry is laid out as its neighbours are: on a line of its own at their indentation when they
 have lines of their own, after a separator like theirs (a space, a comma and a space) when they
-share a line. It goes after a comment that ends the last entry, and before a closer that had its
-own line. Removing an entry removes its line, or its share of one. Comments stay, except a comment
-that ends the removed entry's own line. A replaced value takes the place of the old one and the
+share a line. It goes after a comma or a comment that ends the last entry, and before blank lines
+and a closer that had its own line. An element put at the front of a list goes after a comment that
+stands there. The lines sedn adds end as those around them do, in CR LF or LF, and are indented by
+characters. Removing an entry removes its line, or its share of one, with whatever stands between
+its key and its value. Other comments stay, except one that ends the removed entry's own line. A
+replaced value takes the place of the old one and the
 text around it does not move. sedn never reindents or reflows anything it was not asked to change.
 
 ## Claude Code hook
