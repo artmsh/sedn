@@ -219,7 +219,8 @@
 (def open-gaps
   "Gaps of sim-gaps.md that are not ruled on or not fixed yet, each with a look at a failure and
   the text of its case. A failure with a name still fails the run."
-  [])
+  [[:SIM-40 "a keyword that starts with a digit goes into a #:ns map as :_/1, which clojure.edn refuses"
+    (fn [f text] (and (= :invalid-output (:class f)) (str/includes? text "#:") (re-find #":_/\d" (str (:got f)))))]])
 
 (defn attribute "The open gap that shows in failure f of case c, or nil." [c f]
   (let [text (str/join "\n" (concat [(:doc c)] (:ops c) [(second (:bind c))]))]
