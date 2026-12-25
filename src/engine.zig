@@ -244,19 +244,19 @@ const AtomToken = struct { tag: Tag, text: []const u8 };
 
 /// The one token of an atom under its metadata and tags, with its tag.
 fn bareToken(f: Form) ?AtomToken {
-    const s = switch (f) {
-        .src => |s| s,
-        else => return null,
-    };
-    const sh = shapeOf(s);
+    return if (f == .src) tokenAt(f.src, shapeOf(f.src)) else null;
+}
+
+fn tokenAt(s: Src, sh: Shape) ?AtomToken {
     if (sh.kind != .atom or sh.at + 1 != s.end) return null;
     return .{ .tag = s.doc.tags[sh.at], .text = s.doc.text(sh.at) };
 }
 
 /// The one token of an untagged atom, with its tag.
 fn atomToken(f: Form) ?AtomToken {
-    if (f != .src or shapeOf(f.src).tagged) return null;
-    return bareToken(f);
+    if (f != .src) return null;
+    const sh = shapeOf(f.src);
+    return if (sh.tagged) null else tokenAt(f.src, sh);
 }
 
 /// What can read the same as a form spelled otherwise. An exact one, such as a
@@ -744,7 +744,8 @@ pub const Engine = struct {
         switch (d.tags[i]) {
             .lparen, .lbracket, .lbrace, .hash_set, .hash_fn => return d.pairs[i] + 1,
             .string => return i + 1,
-            .symbol, .keyword, .integer, .float, .kw_nil, .kw_true, .kw_false => if (!splits(d, i) and !overruns(d, i)) return i + 1,
+            .symbol, .keyword, .kw_nil, .kw_true, .kw_false => if (d.ends[i] != d.starts[i + 1]) return i + 1,
+            .integer, .float => if (d.ends[i] != d.starts[i + 1] and !overruns(d, i)) return i + 1,
             else => {},
         }
         const end = try d.skip(i, 1);
@@ -1503,7 +1504,7 @@ pub const Engine = struct {
                 return found;
             }
         };
-        const class = classOf(key);
+        var class: ?Class = null;
         var value: ?[]const u8 = null;
         var is_key = true;
         for (items, 0..) |it, i| {
@@ -1511,7 +1512,9 @@ pub const Engine = struct {
             defer is_key = c.kind != .map or !is_key;
             if (!is_key) continue;
             if (try self.keyEql(key, it.form, c.ns)) return .{ .item = i };
-            if (found.alike != null or class == .exact or classOf(it.form) != class) continue;
+            if (found.alike != null) continue;
+            if (class == null) class = classOf(key);
+            if (class == .exact or classOf(it.form) != class) continue;
             if (class == .string and mem.findScalar(u8, atomText(key), '\\') == null and mem.findScalar(u8, atomText(it.form), '\\') == null) continue;
             if (value == null) value = (try self.valueKey(key, 0)) orelse return self.tooDeep(key);
             const other = (try self.valueKey(it.form, 0)) orelse continue;
