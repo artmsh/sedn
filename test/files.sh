@@ -38,8 +38,60 @@ run -i "$put"; eq "-i without a file: exit 2" 2: "$rc:$out"
 [ -n "$err" ] && ok "-i without a file: a message" || bad "-i without a file: a message" "$err"
 for args in '--foo' '-f' '--arg' '--arg x' '--edn x' ''; do
   # shellcheck disable=SC2086 # each word is an argument
-  run $args; eq "sedn $args: exit 2" "2:" "$rc:$out"
+  run $args; eq "sedn $args: exit 2" "2::yes" "$rc:$out:$([ -n "$err" ] && echo yes)"
 done
+
+# --- programs, as an argument and from a file
+printf '{:b 1}' >b.edn
+while IFS='|' read -r p want; do
+  run "$p" b.edn; eq "program '$p': exit 2" 2: "$rc:$out"; says "program '$p': what is wrong" "$want"
+  printf '%s' "$p" >p; run -f p b.edn; eq "-f, program '$p': exit 2" 2: "$rc:$out"; says "-f, program '$p': what is wrong" "$want"
+done <<'END'
+|program: no op
+; c|program: no op
+#_(count)|program: no op
+()|program: ()
+x|program: expected (op ...), found x
+[1]|program: expected (op ...), found [1]
+(count|program: 1:7: unterminated collection
+(count))|program: 1:8: unexpected )
+(assoc-in [:a])|assoc-in takes a path and a value
+(update-in [:a])|update-in takes a path and a function
+END
+run '(count) #_ (frob) (identity)' b.edn; eq "a discarded op is skipped" 0:1 "$rc:$out"
+printf ';; c\n(assoc-in [:x] 1)\n; d\n(update-in [:b] inc) ; e\n' >p
+run -f p b.edn; eq "-f with comments and two ops" '0:{:b 2 :x 1}' "$rc:$out"
+run -f nofile b.edn; eq "-f on a missing file: exit 2" 2: "$rc:$out"; says "-f on a missing file: named" nofile
+for p in '(assoc-in [:x] 1) (get-in [:x])' '(inc) (view-single [:b])' '(view [:b]) (count)'; do
+  run -i "$p" b.edn; eq "-i $p: exit 2, nothing written" '2::{:b 1}' "$rc:$out:$(cat b.edn)"
+  printf '%s' "$p" >p; run -i -f p b.edn; eq "-i -f, $p: exit 2, nothing written" '2::{:b 1}' "$rc:$out:$(cat b.edn)"
+done
+
+# --- what is selected
+u='\u'
+printf '{:n nil :f false :c [1 ; c\n 2] :v ["x" 2 :k] :m ^:q "s" :t #i "s" :bad "\\q" :e "a\\tb\\n\\"\\\\%s"}' "${u}0041" >sel.edn
+nl='~'  # stands for a line end
+while IFS='|' read -r args p want; do
+  # shellcheck disable=SC2086 # an option or none
+  out=$("$sedn" $args "$p" sel.edn b.edn 2>/dev/null); eq "sedn $args '$p'" "$want" "$?:${out//$'\n'/$nl}"
+done <<'END'
+|(get-in [:n])|0:nil
+|(get-in [:f])|0:false
+|(get-in [:c])|0:[1 ; c~ 2]
+|(get-in [:b])|0:1
+|(get-in [:zz])|1:
+|(view (*> [:v] each))|0:"x"~2~:k
+-r|(view (*> [:v] each))|0:x~2~:k
+-r|(get-in [:m])|0:s
+-r|(get-in [:t])|0:#i "s"
+-r|(get-in [:n])|0:nil
+-r|(get-in [:e])|0:a	b~"\A
+-r|(get-in [:bad])|2:
+END
+run '(get-in [:v]) (update-in [1] inc)' sel.edn; eq "an op after get-in works on what it selected" '0:["x" 3 :k]' "$rc:$out"
+run '(view-single [:f])' sel.edn; eq "view-single of false" 0:false "$rc:$out"
+run '(view-single (*> [:v] nothing))' sel.edn; eq "view-single of nothing: exit 2" 2: "$rc:$out"
+run '(view-single (*> [:v] each))' sel.edn; eq "view-single of three: exit 2" 2: "$rc:$out"
 
 # --- bindings
 printf '[0]' >v.edn
@@ -55,6 +107,8 @@ run --arg x 1 --edn x 2 '(assoc-in [0] $x)' v.edn; eq "--arg and --edn of one na
 text=$'q" b\\ \n\r\t ; #_ $x é\x01'
 run --arg x "$text" '(assoc-in [0] $x)' v.edn; printf '%s' "$out" >w.edn
 run -r '(get-in [0])' w.edn; eq "--arg and -r give a text back" "$text" "$out"
+run --check w.edn; eq "--arg leaves valid EDN" 0: "$rc:$err"
+for text in '' -x --; do run --arg x "$text" '(assoc-in [0] $x)' v.edn; eq "--arg '$text'" "0:[\"$text\"]" "$rc:$out"; done
 
 # --- --check goes on after a file it cannot read
 printf '{:a' >open.edn; printf '{}' >ok.edn; printf '{}' >locked.edn; chmod 0 locked.edn; mkdir sub
@@ -87,7 +141,7 @@ rm -f wide.edn
 abc() { local f; for f in a b c; do printf '{:a 1}' >$f.edn; done; }
 same() { eq "$1: exit 2, nothing written" '2:{:a 1}{:a 1}{:a 1}' "$rc:$(cat a.edn b.edn c.edn)"; }
 printf '[1]' >vec.edn
-for f in open.edn locked.edn vec.edn sub no/x.edn -; do
+for f in open.edn locked.edn vec.edn sub no/x.edn b.edn/x.edn -; do
   abc; run -i "$put" a.edn "$f" c.edn; same "-i with $f among the files"
   says "-i names $f" "$([ "$f" == - ] && echo stdin || echo "$f")"
 done
@@ -118,6 +172,10 @@ run -i "$put" sub/d2; eq "-i through dangling links creates the target" '0:{:n 1
 eq "-i keeps the dangling links" 'real/new.edn ../d1' "$(readlink d1) $(readlink sub/d2)"
 ln -s nodir/new.edn d3; run -i "$put" d3; eq "-i, the target's directory is missing: exit 2" '2:nodir/new.edn' "$rc:$(readlink d3)"
 ln -s loop loop; run -i "$put" loop; eq "-i on a loop of links: exit 2" 2 $rc
+
+# --- a changed file
+printf '{:a 1}' >one.edn; ino=$(ls -i one.edn); run -i "$put" one.edn
+eq "-i prints nothing and gives a new inode" '0::{:a 1 :n 1}:new' "$rc:$out$err:$(cat one.edn):$([ "$ino" == "$(ls -i one.edn)" ] || echo new)"
 
 # --- modes
 for m in 600 640 444 755; do for u in 077 000; do
@@ -175,7 +233,7 @@ done
 mkdir rod; printf '{:a 1}' >rod/a.edn; touch -t 202001010000 rod/a.edn; chmod 444 rod/a.edn; chmod 555 rod
 was=$(ls -lind rod rod/a.edn); run -i '(assoc-in [:a] 1)' rod/a.edn; eq "-i without a change in a read-only directory" "0:$was" "$rc:$(ls -lind rod rod/a.edn)"
 chmod 755 rod
-run -i '(update [:z] inc)' none.edn; eq "-i creates nothing for a lens" '0:no' "$rc:$(there none.edn)"
+for p in '(update [:z] inc)' '(dissoc-in [:z])'; do run -i "$p" none.edn; eq "-i $p creates nothing" '0:no' "$rc:$(there none.edn)"; done
 chmod 755 ro
 eq "no temporary file is left" '' "$(leftovers . real ro sub)"
 

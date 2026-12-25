@@ -84,6 +84,7 @@ a repeated key|{:a 1 :a 2}|0::{:a 1 :a 2 :n 1}
 a stray closer|{:a 1}}|2:sedn: d.edn:1:7: unexpected }:{:a 1}}
 a bracket left open|{:a [1}|2:sedn: d.edn:1:7: unexpected }:{:a [1}
 a character it cannot read|{:a é}|2:sedn: d.edn:1:5: unexpected é:{:a é}
+a BOM|\xef\xbb\xbf{}|2:sedn: d.edn:1:1: unexpected ﻿:﻿{}
 a tag without a form|{:a #b}|2:sedn: d.edn:1:7: unexpected }:{:a #b}
 END
 

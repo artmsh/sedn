@@ -213,7 +213,7 @@ fn deny(a: Allocator, reason: []const u8) u8 {
 }
 
 pub fn run(a: Allocator, input: []const u8) u8 {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, a, input, .{}) catch return 0;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, input, .{ .duplicate_field_behavior = .use_last }) catch return 0;
     const tool = str(root, "tool_name") orelse return 0;
     if (root != .object) return 0;
     const ti = root.object.get("tool_input") orelse return 0;

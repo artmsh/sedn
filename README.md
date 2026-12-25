@@ -185,8 +185,11 @@ all passed
 
 It runs the unit tests, two property tests over real files (for every path: set, remove and
 extend there, then check that the result parses, reads back, and differs from the input by
-exactly the tokens the op is about) and three scripts against the built binary: `test/e2e.sh` for
-programs, `test/files.sh` for the command line and `-i`, `test/hook.sh` for the Claude Code hook.
+exactly the tokens the op is about) and six scripts against the built binary: `test/e2e.sh` for
+programs, `test/files.sh` for the command line and `-i`, `test/hook.sh` for the Claude Code hook,
+`test/edn.sh` for `--check` against the verdicts of `clojure.edn` in `test/edn-table.txt`,
+`test/large.sh` for documents over 1 MiB and writes cut short, `test/docs.sh` for the examples and
+names in the documents.
 [clz-reader](https://github.com/artmsh/clz-reader) is pinned by URL and hash in `build.zig.zon`;
 sedn uses its token tape and bracket-pair table and builds no syntax tree
 ([how it works](docs/GUIDE.md#how-it-works)).

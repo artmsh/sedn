@@ -62,11 +62,11 @@ call "MultiEdit creates and goes on" deny - MultiEdit '{"edits":[{"old_string":"
 call "old_string on a missing file is the tool's to refuse" allow - Edit '{"old_string":"a","new_string":"{"}'
 
 # --- replace_all
-call 'replace_all "true" counts as true' deny ';; :a\n{:a 1}\n' Edit '{"old_string":":a","new_string":":b","replace_all":"true"}'
-call 'replace_all false is the first match' allow ';; :a\n{:b 1}\n' Edit '{"old_string":":a","new_string":":c","replace_all":false}'
+call "replace_all as the string true counts as true" deny ';; :a\n{:a 1}\n' Edit '{"old_string":":a","new_string":":b","replace_all":"true"}'
+call "replace_all false is the first match" allow ';; :a\n{:b 1}\n' Edit '{"old_string":":a","new_string":":c","replace_all":false}'
 
-call 'replace_all false, the first match is a token' deny '{:a 1} ; :a\n' Edit '{"old_string":":a","new_string":":c","replace_all":false}'
-call 'without replace_all the first match' allow ';; :a\n{:b 1}\n' Edit '{"old_string":":a","new_string":":c"}'
+call "replace_all false, the first match is a token" deny '{:a 1} ; :a\n' Edit '{"old_string":":a","new_string":":c","replace_all":false}'
+call "without replace_all the first match" allow ';; :a\n{:b 1}\n' Edit '{"old_string":":a","new_string":":c"}'
 call "MultiEdit, a later edit works on the result of the first" deny ';; x\n{:a 1}\n' MultiEdit '{"edits":[{"old_string":"x","new_string":"y"},{"old_string":"y\n{:a","new_string":"y\n{:b"}]}'
 call "MultiEdit, the edits cancel out" allow '{:a 1}\n' MultiEdit '{"edits":[{"old_string":":a","new_string":":b"},{"old_string":":b","new_string":":a"}]}'
 call "MultiEdit, broken in between and whole at the end" allow '{:a 1}\n' MultiEdit '{"edits":[{"old_string":"1}","new_string":"1"},{"old_string":"{:a 1","new_string":"{:a 1}"}]}'
@@ -128,6 +128,8 @@ named "a name that ends in .edn, whatever it links to" deny "$dir/text.edn"
 named "a new file in a missing directory" deny "$dir/no/x.edn"
 named ".edn as the whole name" deny "$dir/.edn"
 named "another extension" none "$dir/x.txt"
+cp "$dir/X.EDN" "$dir/locked.edn"; chmod 0 "$dir/locked.edn"
+named "a file that cannot be read" none "$dir/locked.edn"
 
 # --- JSON as it may come
 u='\u'
@@ -136,6 +138,8 @@ call "a surrogate pair in the input" deny '{:a "😀"}\n' Edit "{\"old_string\":
 deep=$(printf '%10000s' ''); deep=${deep// /[}1${deep// /]}
 out=$(printf '{"x":%s,"tool_name":"Write","session_id":1,"tool_input":{"file_path":"%s","content":"{","y":[1]}}' "$deep" "$dir/X.EDN" | "$sedn" hook 2>&1); rc=$?
 eq "hook: 10,000 nested arrays beside the call" 0:deny "$rc:$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out" 2>&1)"
+out=$(printf '{"tool_name":"Read","tool_name":"Write","tool_input":{"file_path":"%s","content":"1","content":"{"}}' "$dir/X.EDN" | "$sedn" hook 2>&1); rc=$?
+eq "hook: of a repeated key the last counts, as in JSON.parse" 0:deny "$rc:$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out" 2>&1)"
 
 # --- input that is no call: no decision, no crash
 f=$dir/t.edn; printf '{:a 1}' >"$f"
