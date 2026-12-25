@@ -122,7 +122,7 @@ test "a new entry follows the layout of the entries beside it" {
 test "a new entry goes after the comment that ends the last one" {
     try t("(assoc-in [:b] 2)", "{:a 1 ; one\n}", "{:a 1 ; one\n :b 2\n}");
     try t("(conj 3)", "[1 2 ; two\n]", "[1 2 ; two\n 3\n]");
-    try t("(conj 1)", "[;; nothing yet\n]", "[;; nothing yet\n1]");
+    try t("(conj 1)", "[;; nothing yet\n]", "[;; nothing yet\n1\n]");
     try t("(assoc-in [:b] 2)", "{:a 1\n ;; :old 0\n }", "{:a 1\n ;; :old 0\n :b 2\n }");
 }
 
@@ -925,6 +925,117 @@ test "lenses: first and last of an empty collection are nil" {
         .{ .p = "(update [:a] last) (update (*> [:a] (conditionally nil?)) (put 1))", .i = "{:a ()}", .w = "{:a 1}" },
         .{ .p = "(update-in [:zz] first)", .i = "{:a 1}", .w = "{:a 1}" },
     });
+}
+
+test "an added line ends as the lines around it do" {
+    try table(&.{
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a 1\r\n :b 2}\r\n", .w = "{:a 1\r\n :b 2\r\n :c 3}\r\n" },
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a 1\r\n :b 2 ; b\r\n }", .w = "{:a 1\r\n :b 2 ; b\r\n :c 3\r\n }" },
+        .{ .p = "(dissoc-in [:b])", .i = "{:a 1\r\n :b 2 ; b\r\n :c 3}", .w = "{:a 1\r\n :c 3}" },
+        .{ .p = "(assoc-in [:a] 1)", .i = "; c\r\n", .w = "; c\r\n{:a 1}\r\n" },
+        .{ .p = "(conj 0)", .i = "(1\r\n 2)", .w = "(0\r\n 1\r\n 2)" },
+        .{ .p = "(conj 1 2)", .i = "[;; a\r\n]", .w = "[;; a\r\n1\r\n2\r\n]" },
+        .{ .p = "(dissoc-in [:a])", .i = "{:a 1 ; a\r\n ;; up\r\n :b 2}", .w = "{\r\n ;; up\r\n :b 2}" },
+        .{ .p = "(dissoc-in [:c])", .i = "{:b 2 ; b\r\n :c 3}", .w = "{:b 2 ; b\r\n}" },
+        .{ .p = "(assoc-in [:a :y] 2)", .i = "{:a {:x\r\n     1}}", .w = "{:a {:x\r\n     1\r\n     :y 2}}" },
+        .{ .p = "(assoc-in [:a] 1)", .i = "; c", .w = "; c\n{:a 1}\n" },
+    });
+}
+
+test "an added entry leaves commas, blank lines and the line of the closer" {
+    try table(&.{
+        .{ .p = "(assoc-in [:a] 1)", .i = "{}", .w = "{:a 1}" },
+        .{ .p = "(conj 1)", .i = "[ ]", .w = "[1]" },
+        .{ .p = "(conj 1)", .i = "[ ; none yet\n ]", .w = "[ ; none yet\n 1\n ]" },
+        .{ .p = "(conj 1)", .i = "[#_x]", .w = "[#_x 1]" },
+        .{ .p = "(conj 1)", .i = "[\n #_x\n ]", .w = "[\n #_x\n 1\n ]" },
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a 1,\n :b 2,\n}", .w = "{:a 1,\n :b 2,\n :c 3\n}" },
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a 1\n :b 2\n\n}", .w = "{:a 1\n :b 2\n :c 3\n\n}" },
+        .{ .p = "(conj 1)", .i = "[\n]", .w = "[1\n]" },
+        .{ .p = "(conj 1)", .i = "[\n ;; x\n]", .w = "[\n ;; x\n 1\n]" },
+        .{ .p = "(conj 3)", .i = "[1, 2,\n]", .w = "[1, 2, 3\n]" },
+        .{ .p = "(conj 3)", .i = "[1 2,]", .w = "[1 2 3,]" },
+        .{ .p = "(assoc-in [:b] 2)", .i = "{:a 1, ; one\n\n}", .w = "{:a 1, ; one\n :b 2\n\n}" },
+        .{ .p = "(conj 3 4)", .i = "[1\n 2,\n\n ]", .w = "[1\n 2,\n 3\n 4\n\n ]" },
+    });
+}
+
+test "an added line is indented by characters, from where the collection stands" {
+    try table(&.{
+        .{ .p = "(update-in [:k 0] conj 3) (update-in [:k] conj 4)", .i = "{:k [[1\n      2]]}", .w = "{:k [[1\n      2\n      3]\n     4]}" },
+        .{ .p = "(update-in [\"имя\"] assoc :b 2)", .i = "{\"имя\" {:a 1\n        }}", .w = "{\"имя\" {:a 1\n        :b 2\n        }}" },
+        .{ .p = "(assoc-in [:b] 2)", .i = "\t{:a 1\n\t}", .w = "\t{:a 1\n\t :b 2\n\t}" },
+        .{ .p = "(assoc-in [:kkkkkkk] {:a\n 1}) (assoc-in [:kkkkkkk :b] 2)", .i = "{}", .w = "{:kkkkkkk {:a\n 1\n :b 2}}" },
+        .{ .p = "(update-in [:k 0] inc) (update-in [:k] conj 4)", .i = "{:k [1\n    ]}", .w = "{:k [2\n     4\n    ]}" },
+        .{ .p = "(update-in [:k] conj 2)", .i = "{:k ^:m #{1\n }}", .w = "{:k ^:m #{1\n          2\n }}" },
+    });
+}
+
+test "sort takes strings by their characters" {
+    try table(&.{
+        .{ .p = "(sort)", .i = "[\"a b\" \"a\"]", .w = "[\"a\" \"a b\"]" },
+        .{ .p = "(sort)", .i = "[\"a!\" \"a\"]", .w = "[\"a\" \"a!\"]" },
+        .{ .p = "(sort)", .i = "[\"a!\" \"a\\tb\"]", .w = "[\"a\\tb\" \"a!\"]" },
+        .{ .p = "(sort)", .i = "{\"b c\" 1 \"b\" 2}", .w = "{\"b\" 2 \"b c\" 1}" },
+        .{ .p = "(sort)", .i = "[\"b\" :a 2 \"a\"]", .w = "[2 \"a\" \"b\" :a]" },
+    });
+}
+
+test "an index is a plain decimal integer" {
+    try table(&.{
+        .{ .p = "(get-in [010])", .i = "[0 1 2 3 4 5 6 7 8 9 10]" },
+        .{ .p = "(get-in [0x1])", .i = "[0 1]" },
+        .{ .p = "(get-in [1N])", .i = "[0 1]" },
+        .{ .p = "(view (xth 010))", .i = "[0 1 2 3 4 5 6 7 8 9 10]" },
+        .{ .p = "(get-in [+1])", .i = "[0 1]", .w = "1\n" },
+        .{ .p = "(get-in [01])", .i = "[1 2]" },
+        .{ .p = "(assoc-in [00] 1)", .i = "[1 2]" },
+        .{ .p = "(view (xth 010))", .i = "[1 2]" },
+    });
+}
+
+test "merge of an empty map makes a map of nothing" {
+    try table(&.{
+        .{ .p = "(merge {:a 9 :c 3} nil {:c 4})", .i = "{:a 1, :b 2}", .w = "{:a 9, :b 2, :c 4}" },
+        .{ .p = "(merge [1])", .i = "{}" },
+        .{ .p = "(merge {:a 1})", .i = "[1]" },
+        .{ .p = "(update-in [:m] merge {:a 1})", .i = "{}", .w = "{:m {:a 1}}" },
+        .{ .p = "(update-in [:m] merge {})", .i = "{:x 1}", .w = "{:x 1 :m {}}" },
+        .{ .p = "(update-in [:m] merge nil)", .i = "{:x 1}", .w = "{:x 1}" },
+        .{ .p = "(update-in [:m] merge nil {})", .i = "{:x 1}", .w = "{:x 1 :m {}}" },
+    });
+}
+
+test "adding n elements takes memory in proportion to n" {
+    const n = 4000;
+    for ([_][2][]const u8{ .{ "(into [", "[]" }, .{ "(into [", "()" }, .{ "(into [", "#{}" }, .{ "(merge {", "{}" }, .{ "(assoc ", "{}" } }) |c| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, c[0]);
+        for (0..n) |i| try text.print(a, "{d} ", .{i});
+        try text.appendSlice(a, if (c[0][1] == 'i') "])" else if (c[0][1] == 'm') "})" else ")");
+        var e: Engine = .{ .a = a };
+        _ = try e.runText(text.items, c[1]);
+        const each = arena.queryCapacity() / n;
+        if (each < 2000) continue;
+        std.debug.print("{s} on {s}: {d} bytes for each element\n", .{ c[0], c[1], each });
+        return error.TooMuchMemory;
+    }
+}
+
+test "a message quotes one line of the document, 60 characters at most" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long = "\"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\"";
+    for ([_][]const u8{ "{:a " ++ long ++ "}", "{:a [1\n 2]}", "{:a [1\r\n 2]}" }) |doc| {
+        var e: Engine = .{ .a = a };
+        try testing.expectError(error.Fail, e.runText("(update-in [:a] inc)", doc));
+        try testing.expect(std.mem.findAny(u8, e.msg, "\r\n") == null);
+        try testing.expect(try std.unicode.utf8CountCodepoints(e.msg) < 100);
+    }
 }
 
 const Path = struct { text: []const u8, index: bool };
