@@ -130,7 +130,8 @@ bad.edn:1:7: Duplicate key: :a
 
 Exit status: 0 done, 1 `get-in` or `view` selected nothing or `--check` found a bad file, 2 error.
 The [guide](docs/GUIDE.md) and `sedn --help` hold the full reference: path segments, functions,
-lenses and predicates, file handling and layout rules.
+lenses and predicates, file handling and layout rules. [docs/features.md](docs/features.md) gives
+the reason, origin and limits of each behaviour.
 
 ## Claude Code hook
 
@@ -163,6 +164,12 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
   more: an odd map the path does not pass through goes out as it came in. `--check` is the full
   parse.
 - Arithmetic is on decimal integers that fit 64 bits, and floats.
+- What is valid EDN is decided by clz-reader, which differs from Clojure in places. It rejects
+  symbols, keywords, tags and character literals outside ASCII (`:café`; strings and comments may
+  hold any character), so an edit refuses a file that holds one, and the hook lets only its
+  comments and whitespace change. It splits a symbol at an inner colon, so `--check` finds an odd
+  map in `{test:jvm 1}`. It misses some duplicates: `1` beside `1N`, `[1]` beside `(1)`, and two
+  maps or sets with the same members in another order.
 
 ## Development
 
@@ -178,7 +185,45 @@ all passed
 
 It runs the unit tests, two property tests over real files (for every path: set, remove and
 extend there, then check that the result parses, reads back, and differs from the input by
-exactly the tokens the op is about) and `test/e2e.sh` against the built binary.
+exactly the tokens the op is about) and three scripts against the built binary: `test/e2e.sh` for
+programs, `test/files.sh` for the command line and `-i`, `test/hook.sh` for the Claude Code hook.
 [clz-reader](https://github.com/artmsh/clz-reader) is pinned by URL and hash in `build.zig.zon`;
 sedn uses its token tape and bracket-pair table and builds no syntax tree
 ([how it works](docs/GUIDE.md#how-it-works)).
+
+### Merge gate
+
+`main` moves only to a commit that passes [`tools/gate.sh`](tools/gate.sh), which finds its checks by
+pattern: `zig fmt` on every Zig file, shellcheck (severity warning) on every shell script, every step
+`zig build -l` lists, the release build that `hooks/install.conf` installs with every `test/*.sh` run
+against it, and the test of the gate itself. A step or script that reports no tests fails, and so does a
+`test` block that no test binary contains. A step that is not a check says "not in the gate" in its
+description.
+
+```sh
+tools/gate.sh                    # check the working tree
+hooks/gate-main                  # check the commit HEAD and record the pass
+tools/install-gate.sh --check    # is the gate in force in this clone, and what would installing change
+tools/install-gate.sh            # put it in force
+```
+
+The gate is the `prepared` state of git's `reference-transaction` hook, so it sees commits, merges,
+fast-forwards, rebases, resets, pulls, pushes into the repository and `update-ref`, and `--no-verify` does
+not skip it. It tests a clean copy of the commit with an empty `HOME` and no network, using `main`'s
+`tools/gate.sh` and then the commit's own if that differs. A pass is recorded in `.git/gate` by the hash of
+the files, of the gate script and of the tool versions, so merging a branch that `hooks/gate-main` passed
+takes no time. An untested commit is tested during the merge, for at most 60 s because git holds the lock
+on `main` meanwhile; when the last full run took longer, the hook only looks for a recorded pass and prints
+the command to run. Moving `main` back to an ancestor is not tested. Deleting `main` or renaming a branch
+onto it is refused. After a refusal the message names the failed check, the log and the command that puts
+the checkout back.
+
+Hooks are local configuration, so each clone needs `tools/install-gate.sh` once. It sets `core.hooksPath`
+to the absolute path of `.git/hooks` and puts a stub there that runs the `hooks/` of `main`, whichever
+branch a worktree has checked out. When a move is done, the same hook builds and installs the release
+binary ([`hooks/install-release`](hooks/install-release)). Do not run release-install-hook's
+`ensure --apply` in this repository: it replaces the hook with its template and resets `core.hooksPath`,
+which removes the gate (dk 2140). `tools/install-gate.sh --check` fails when that has happened.
+
+A local hook guards against mistakes and not against intent: `git -c core.hooksPath=/dev/null …` goes past
+it, as does `git branch -C BRANCH main`, for which git runs no hook.

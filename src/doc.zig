@@ -94,6 +94,52 @@ pub const Doc = struct {
     }
 };
 
+/// How many characters of a document a message quotes at most.
+const QUOTED: usize = 60;
+
+/// `text` with U+FFFD for each byte that is not part of a UTF-8 character.
+pub fn lossy(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return text;
+    var buf: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const n = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const ch = text[i..@min(i + n, text.len)];
+        const whole = std.unicode.utf8ValidateSlice(ch);
+        try buf.appendSlice(arena, if (whole) ch else "\xef\xbf\xbd");
+        i += if (whole) ch.len else 1;
+    }
+    return buf.items;
+}
+
+/// A piece of a document as a message quotes it: valid UTF-8, no further than
+/// the end of its line, and at most `QUOTED` characters.
+pub fn quote(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    const line = text[0 .. std.mem.findAny(u8, text, "\r\n") orelse text.len];
+    // No character is longer than four bytes, so what is cut here is cut below too.
+    const s = try lossy(arena, line[0..@min(line.len, 4 * (QUOTED + 1))]);
+    var it: std.unicode.Utf8Iterator = .{ .bytes = s, .i = 0 };
+    for (0..QUOTED) |_| if (it.nextCodepointSlice() == null) return s;
+    return if (it.i == s.len) s else std.mem.concat(arena, u8, &.{ s[0..it.i], "..." });
+}
+
+/// `part`, a slice of `src`, extended to the end of the character it ends in: the
+/// lexer rejects a character outside ASCII by its first byte.
+fn wholeChar(src: []const u8, part: []const u8) []const u8 {
+    const from = @intFromPtr(part.ptr) -% @intFromPtr(src.ptr);
+    if (part.len == 0 or from > src.len or part.len > src.len - from) return part;
+    var end = from + part.len;
+    while (end < src.len and src[end] & 0xc0 == 0x80) end += 1;
+    return src[from..end];
+}
+
+/// True when nothing but discarded forms follows token `from`.
+pub fn atEnd(d: *const Doc, from: u32) error{Syntax}!bool {
+    var i = from;
+    while (d.tags[i] == .hash_discard) i = try d.skip(i + 1, 1);
+    return d.tags[i] == .eof;
+}
+
 /// What a full parse of `src` reports first, as `LINE:COL: message`; null when it
 /// parses. `strict` reads as EDN (no quote, deref, regex, reader conditionals);
 /// otherwise as Clojure source, which is what a document that is merely passed
@@ -107,7 +153,8 @@ pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
         .borrow_source = true,
     }) catch |e| return @errorName(e);
     _ = p.parseAllAst() catch |e| {
-        const d = p.diag orelse return @errorName(e);
+        var d = p.diag orelse return @errorName(e);
+        d.lexeme = quote(arena, wholeChar(src, d.lexeme)) catch return "out of memory";
         var aw: std.Io.Writer.Allocating = .init(arena);
         aw.writer.print("{d}:{d}: ", .{ d.line, d.col }) catch return "out of memory";
         if (d.msg != null) {
@@ -123,13 +170,46 @@ pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
 }
 
 /// True when `a` and `b` hold the same tokens in the same order, whatever the
-/// whitespace and comments between them. O(a + b).
+/// whitespace and comments between them. Holds for texts the lexer rejects parts
+/// of as well: those parts are compared as tokens, and where whitespace beside a
+/// token could make another token of it, both must have it or neither. False when
+/// in doubt. O(a + b).
 pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
     const ta = reader.tape.Tape.build(arena, a) catch return false;
     const tb = reader.tape.Tape.build(arena, b) catch return false;
-    if (ta.tags.len != tb.tags.len) return false;
-    for (0..ta.tags.len) |i| {
+    if (!std.mem.eql(Tag, ta.tags, tb.tags)) return false;
+    const rejects = std.mem.findScalar(Tag, ta.tags, .err) != null;
+    for (ta.tags, 0..) |tag, i| {
         if (!std.mem.eql(u8, a[ta.starts[i]..ta.ends[i]], b[tb.starts[i]..tb.ends[i]])) return false;
+        const gap_a = a[if (i == 0) 0 else ta.ends[i - 1]..ta.starts[i]];
+        const gap_b = b[if (i == 0) 0 else tb.ends[i - 1]..tb.starts[i]];
+        if (rejects and !(blank(gap_a) and blank(gap_b))) return false;
+        if (i > 0 and tag != .eof and joins(ta.tags[i - 1], tag) and (gap_a.len == 0) != (gap_b.len == 0)) return false;
     }
+    return true;
+}
+
+/// Whether `next` right after `tag` can read otherwise than with a space between
+/// them: `test:jvm` is one symbol, though the lexer makes two tokens of it.
+fn joins(tag: Tag, next: Tag) bool {
+    if (tag == .err or next == .err) return true;
+    switch (tag) {
+        .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .hash_set, .hash_fn, .string, .regex => return false,
+        else => {},
+    }
+    return switch (next) {
+        .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .string => false,
+        else => true,
+    };
+}
+
+/// True when `gap` holds only whitespace, commas and comments.
+fn blank(gap: []const u8) bool {
+    var i: usize = 0;
+    while (i < gap.len) : (i += 1) switch (gap[i]) {
+        ' ', '\t', '\r', '\n', ',' => {},
+        ';' => i = std.mem.findScalarPos(u8, gap, i, '\n') orelse return true,
+        else => return false,
+    };
     return true;
 }

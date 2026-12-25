@@ -22,17 +22,35 @@ several values at once: `*` is every value of a map or every element, and a map 
 `{:id :lint}` is every element of a vector, list or set that is a map holding those entries.
 Metadata and tags are transparent, so a path walks through `^:private {...}` and
 `#profile {...}` as through the map itself, and `:db/host` finds `:host` inside `#:db{...}`,
-as `db/host` finds the symbol key `host`. A write into the members of a set keeps one of the
-members that end up equal.
+as `db/host` finds the symbol key `host`. Forms are compared as written: `10` does not find
+`0xA`. The first of duplicate keys is used. A segment that cannot index a vector or list, such as
+`[:k]`, is an error; a lens names nothing there. `*` or a map that matches nothing changes nothing
+and says nothing, but at a map or under a missing key a map segment is a key like any other.
+A write into the members of a set keeps one of the members that end up equal.
 
 Functions: `assoc dissoc merge conj into inc dec + - * str not sort keys vals count first last identity`.
 `conj` appends to a vector, adds to a set, prepends to a list, and on nothing makes a vector.
+`sort` puts integers first by value and everything else, floats and ratios too, after them by text.
 After a `get-in` the rest of the program works on what it selected, so
 `(get-in [:deps]) (keys)` prints the dependency names.
 
 `$NAME` in a program stands for a value bound on the command line: `--arg NAME TEXT` binds a
 string, quoted and escaped, and `--edn NAME EDN` binds any form. That keeps shell quoting out of
-the program. `-f FILE` reads the program from a file. `sedn --help` has the full reference.
+the program.
+
+| Option | Effect |
+|---|---|
+| `-i`, `--in-place` | Write the result back to each file ([Files](#files)). |
+| `-r`, `--raw` | Print a selected string as its characters; `-ir` is `-i -r`. |
+| `-f`, `--file FILE` | Read the program from a file. |
+| `--arg NAME TEXT`, `--edn NAME EDN` | Bind `$NAME`. |
+| `--check` | Parse only ([Files](#files)). |
+| `-h`, `--help`, `--version` | Print the short reference; the version. |
+| `--` | End the options: what follows may begin with `-`. |
+
+Options may stand anywhere. With `--check` or `-f` every other argument is a file; otherwise the
+first is the program. `--edn` takes one form, with any comments around it, and a name can be bound
+once.
 
 ## Lenses
 
@@ -97,13 +115,21 @@ change. A `delete` whose focus is a whole top-level form, as in `(delete (condit
 
 Without a file, or with `-`, the document is stdin and the result goes to stdout. `-i` writes
 the result back: to a temporary file beside the original and then a rename over it, so a reader
-sees the old bytes or the new ones. A symlink keeps pointing where it did, the file keeps its
-mode, a file the program did not change is not written at all, and a file that does not exist is
-an empty document. `-i` refuses a program with `get-in` or `view`, which would replace the file with
-the selection.
+sees the old bytes or the new ones. The file keeps its mode, a file the program did not change is
+not written at all, and a file that does not exist is an empty document (without `-i`, an error);
+a new file gets the mode the umask leaves. A symlink keeps pointing where it did, and one whose
+target does not exist gets that target, if its directory is there. `-i` refuses a program with
+`get-in` or `view`, which would replace the file with the selection, and anything that is not a
+regular file.
+
+With several files `-i` reads and computes them all and writes all the temporary files before it
+renames the first, so an error in one leaves every file as it was. If a rename fails, the message
+names the files already written. The same file named twice, also through a link, is an error.
 
 `sedn --check FILE...` parses each file as strict EDN and exits 1 with `FILE:LINE:COL: message`
-for one that is not (unbalanced brackets, an odd map, a duplicate key, Clojure-only syntax).
+for one that is not (unbalanced brackets, an odd map, a duplicate key, Clojure-only syntax). A file
+it cannot read is reported too, the rest are still checked, and the exit status is 2. A message
+quotes at most 60 characters of the document and nothing past the end of the line.
 
 Exit status: 0 done, 1 `get-in` or `view` selected nothing or `--check` found a bad file, 2 error.
 
@@ -113,20 +139,29 @@ A new entry is laid out as its neighbours are: on a line of its own at their ind
 have lines of their own, after a separator like theirs (a space, a comma and a space) when they
 share a line. It goes after a comment that ends the last entry, and before a closer that had its
 own line. Removing an entry removes its line, or its share of one. Comments stay, except a comment
-that ends the removed entry's own line. A replaced value takes the place of the old one and the
-text around it does not move. sedn never reindents or reflows anything it was not asked to change.
+that ends the removed entry's own line or stands between its key and its value. A replaced value
+takes the place of the old one and the text around it does not move. sedn never reindents or reflows anything it was not asked to change.
 
 ## Claude Code hook
 
 `sedn hook` is a PreToolUse hook for the Edit, Write and MultiEdit tools. It reads the tool
-call from stdin and, for a file named `*.edn`, works out the text the call would leave behind:
+call from stdin and, for a file named `*.edn` in any case, works out the text the call would leave
+behind. The first of these rules that holds decides:
 
+- the same tokens as before: allowed, whatever the file holds, since only comments or whitespace
+  changed, which sedn has no ops for;
 - not valid EDN: denied, with the position;
 - the file is new, or was not valid EDN before: allowed (creating and repairing are what those
   tools are for);
-- the same tokens as before: allowed, since only comments or whitespace changed, which sedn has
-  no ops for;
 - otherwise denied, with the sedn commands that make such a change.
+
+The text is the one the Edit tool of Claude Code 2.1.358 was seen to leave, which is not always
+`old_string` replaced by `new_string`: it reads CRLF as LF, lets straight quotes match curly ones and
+then writes curly ones, takes a line end away with a deleted text, and writes the whole file when
+`old_string` is empty and the file is missing or blank. A later version can differ. Where the tool
+may write either kind of quote, the call is denied if either text breaks a rule. An `old_string` that
+is not in the file gets no decision, since the tool refuses it, and neither does input that sedn
+cannot read.
 
 In Claude Code's `settings.json`:
 
@@ -144,6 +179,19 @@ In Claude Code's `settings.json`:
 ```
 
 It does not see edits made from the shell (`sed -i`, a redirect).
+
+## Limits
+
+- `-i` puts a new file in the place of the old one: hard links part, extended attributes are lost,
+  and a read-only file is replaced if its directory is writable.
+- There is no lock: of two `-i` runs on one file at once, one edit can be lost.
+- A run that is killed can leave its temporary file, `.sedn-PID-N.tmp`, beside the file it was
+  writing. It is safe to delete.
+- A file of 2 GiB or more is refused.
+- A byte order mark is a syntax error.
+- The column in a message counts bytes.
+- `--check`, and so the hook, refuses more than 512 levels of nesting. So does a lens write into a
+  set, or a rename in a map, that is itself deeper than that.
 
 ## How it works
 

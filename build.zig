@@ -33,10 +33,13 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(unit).step);
 
     // End to end: the installed binary against scratch files.
-    const e2e = b.addSystemCommand(&.{"bash"});
-    e2e.addFileArg(b.path("test/e2e.sh"));
-    e2e.addFileArg(exe.getEmittedBin());
-    test_step.dependOn(&e2e.step);
+    for ([_][]const u8{ "test/e2e.sh", "test/hook.sh", "test/files.sh" }) |script| {
+        const e2e = b.addSystemCommand(&.{"bash"});
+        e2e.addFileArg(b.path(script));
+        e2e.addFileInput(b.path("test/lib.bash"));
+        e2e.addFileArg(exe.getEmittedBin());
+        test_step.dependOn(&e2e.step);
+    }
 
     // Random documents, programs, files and hook calls beside a model of docs/GUIDE.md, in
     // babashka. SIM_SEED, SIM_COUNT and the rest are described in test/sim/main.clj.
