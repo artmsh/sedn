@@ -238,6 +238,29 @@ check_mode() {
 
 }
 
+# <git dir>/gate deleted: the stub makes it again from main, or says what to run.
+deleted_state() {
+  repo "$w/stubbed"; tools/install-gate.sh >/dev/null
+  rm -rf .git/gate
+  try git merge --ff-only bad; eq ".git/gate deleted: a failing commit is refused" "1 $base" "$(($? != 0)) $(main)"
+  said "by the checks" "failed: red"
+  back; rm -rf .git/gate; : >"$w/installs"
+  try git merge --ff-only good; eq ".git/gate deleted: a passing commit gets in" "0 $(git rev-parse good)" "$? $(main)"
+  eq "and the release install starts once" 1 "$(settled 1)"
+  back; rm -rf .git/gate; : >.git/gate
+  try git merge --ff-only good; eq ".git/gate cannot be made: main stays" "1 $base" "$(($? != 0)) $(main)"
+  said "and the installer is named" "Run tools/install-gate.sh"
+  rm .git/gate
+  # main from before the gate: only the copy made by the installer can refuse.
+  git rm -q hooks/gate-main; printf '#!/bin/sh\nexit 0\n' >hooks/reference-transaction; git add -A; ungated commit -qm "no gate"
+  base=$(main); rm -rf .git/gate
+  try git merge --no-edit good; eq "a main without a gate, and no copy of one: main stays" "1 $base" "$(($? != 0)) $(main)"
+  said "and the installer is named here too" "Run tools/install-gate.sh"
+  back; ungated checkout -q good; try tools/install-gate.sh; ungated checkout -q main
+  try git merge --no-edit bad; said "the installer puts the gate back" "failed: red"
+  back; try git merge --no-edit good; eq "and a passing commit gets in" 0 $?
+}
+
 # Before it is installed: core.hooksPath = hooks, the files of the checkout.
 relative() {
   repo "$w/relative"; git config core.hooksPath hooks
@@ -321,10 +344,10 @@ EOF
   printf 'Build Summary: 5/5 steps succeeded; 2/3 tests passed (1 skipped)\n' >summary-test; checks "a skipped test is reported" 0 "SKIPPED zig: 1 in zig build test"
   rm tools/gate-test.sh; checks "the gate's own test cannot be dropped" 1 "tools/gate-test.sh is missing"
   mkdir "$w/few"; for t in git zig jq nm perl awk bash sed uname; do ln -s "$(PATH=$bin:$PATH command -v $t)" "$w/few/$t"; done
-  PATH=$w/few "$BASH" tools/gate.sh >"$w/said" 2>&1; eq "checks: a missing tool refuses" 1 $?; said "and is named" "missing tool: shellcheck"
+  PATH=$w/few "$BASH" tools/gate.sh >"$w/said" 2>&1; eq "checks: a missing tool refuses" 1 $?; said "and is named" "missing tool: shellcheck"; said "as is each other one" "missing tool: bb"
 }
 
-for p in installed free_moves judges the_run check_mode relative check_script; do part "$p"; done
+for p in installed free_moves judges the_run check_mode deleted_state relative check_script; do part "$p"; done
 wait
 fails=0
 for p in "${parts[@]}"; do
