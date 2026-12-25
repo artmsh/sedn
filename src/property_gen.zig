@@ -16,9 +16,10 @@ const Engine = sedn.engine.Engine;
 pub const Tape = reader.tape.Tape;
 
 const SEED: u64 = 2195;
-const ITERATIONS: u64 = 100;
-/// Runs spent on making a failing case smaller.
+const ITERATIONS: u64 = 400;
+/// Runs, and seconds, spent on making a failing case smaller.
 const SHRINKS: usize = 20_000;
+const SHRINK_SECONDS: c.time_t = 20;
 /// A case that takes longer than this many seconds hangs.
 const PATIENCE: c_uint = 60;
 
@@ -190,6 +191,14 @@ pub const Gen = struct {
             if (kind == .map) try kids.append(g.a, try g.val(inner));
         }
         v.kids = kids.items;
+        return v;
+    }
+
+    /// A #:db map; it may hold a key twice.
+    pub fn nsMap(g: *Gen, want: Want) Allocator.Error!Val {
+        var v = try g.valOf(.map, want);
+        v.ns = "db";
+        v.tag = "#:db";
         return v;
     }
 
@@ -866,6 +875,12 @@ fn again(comptime law: Law, arena: *std.heap.ArenaAllocator, replay: []const u32
     return if (law(g)) |_| false else |e| e == err;
 }
 
+fn now() c.time_t {
+    var t: c.timespec = undefined;
+    _ = c.clock_gettime(.MONOTONIC, &t);
+    return t.sec;
+}
+
 /// Looks for the shortest and smallest choices that still break the law in the same
 /// way, and prints what they make.
 fn shrink(name: []const u8, comptime law: Law, seed: u64, err: anyerror, arena: *std.heap.ArenaAllocator, draws: *std.ArrayList(u32)) !void {
@@ -877,13 +892,14 @@ fn shrink(name: []const u8, comptime law: Law, seed: u64, err: anyerror, arena: 
     defer next.deinit(gpa);
     var g: Gen = undefined;
     var runs: usize = 0;
+    const end = now() + SHRINK_SECONDS;
     var better = true;
-    while (better and runs < SHRINKS) {
+    while (better and runs < SHRINKS and now() < end) {
         better = false;
         var width: usize = 32;
         while (width > 0) : (width /= 2) {
             var i: usize = 0;
-            while (i + width <= best.items.len and runs < SHRINKS) {
+            while (i + width <= best.items.len and runs < SHRINKS and now() < end) {
                 next.clearRetainingCapacity();
                 try next.appendSlice(gpa, best.items[0..i]);
                 try next.appendSlice(gpa, best.items[i + width ..]);
@@ -896,9 +912,9 @@ fn shrink(name: []const u8, comptime law: Law, seed: u64, err: anyerror, arena: 
             }
         }
         var i: usize = 0;
-        while (i < best.items.len and runs < SHRINKS) : (i += 1) {
+        while (i < best.items.len and runs < SHRINKS and now() < end) : (i += 1) {
             var low: u32 = 0;
-            while (i < best.items.len and low < best.items[i] and runs < SHRINKS) {
+            while (i < best.items.len and low < best.items[i] and runs < SHRINKS and now() < end) {
                 next.clearRetainingCapacity();
                 try next.appendSlice(gpa, best.items);
                 next.items[i] = low;

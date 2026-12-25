@@ -108,6 +108,33 @@ test "property: a new entry is added after the last one, in its column, and move
     }.law, 100);
 }
 
+test "property: an entry added or renamed is found by its key, in a #:ns map too" {
+    try gen.check(@src(), struct {
+        fn law(g: *Gen) anyerror!void {
+            const roots = try g.a.alloc(Val, 1);
+            roots[0] = if (g.once(2)) try g.nsMap(.{ .depth = 1 }) else try g.valOf(.map, .{ .depth = 2 });
+            const d = try g.lay(roots, .{});
+            const m = d.root();
+            const k = try g.val(.{ .key = true, .depth = 1 });
+            if (try g.has(m, k)) return error.Discard;
+            const key = try g.textOf(k, .{ .gaps = false });
+            try g.note("key", key);
+            const added = try g.fmt("(assoc-in [{s}] :z/new)", .{key});
+            const renamed = if (m.count() > 0) try g.fmt("(update (*> (select-entries [{s}]) [0]) (put {s}))", .{ (try g.seg(m, 0)).?, key }) else added;
+            for ([_][]const u8{ added, renamed }, 0..) |program, i| {
+                const out = switch (try g.run(program, d.src)) {
+                    .out => |s| s,
+                    .fail => |msg| if (m.ns != null and mem.find(u8, msg, "cannot be written as a key") != null) continue else return g.no("{s}: {s}", .{ program, msg }),
+                };
+                const want = if (i == 0 or m.count() == 0) ":z/new" else d.text(m.at(0));
+                try g.eq(program, try g.fmt("{s}\n", .{want}), try g.done(try g.fmt("(get-in [{s}])", .{key}), out));
+                const n = m.count() + @intFromBool(i == 0 or m.count() == 0);
+                try g.eq("entries", try g.fmt("{d}", .{n}), mem.trim(u8, try g.done("(count)", try g.done("(get-in [])", out)), "\n"));
+            }
+        }
+    }.law, 100);
+}
+
 test "property: a removed entry takes its tokens and at most the comment that ends its line" {
     try gen.check(@src(), struct {
         fn law(g: *Gen) anyerror!void {
@@ -185,7 +212,7 @@ test "property: a delete by predicate leaves the elements it does not hold for" 
 test "property: keys and members are one exactly when the reader reads them as equal" {
     try gen.check(@src(), struct {
         fn law(g: *Gen) anyerror!void {
-            const x = try g.val(.{ .key = true, .depth = 2 });
+            const x = if (g.once(4)) try g.nsMap(.{ .key = true, .depth = 1 }) else try g.val(.{ .key = true, .depth = 2 });
             var y = if (g.once(5)) try g.val(.{ .key = true, .depth = 1 }) else try g.respell(x);
             if (g.once(3)) y = try g.tweak(y);
             const tx = try g.textOf(x, .{});
@@ -195,7 +222,7 @@ test "property: keys and members are one exactly when the reader reads them as e
             const mx = (try gen.meaning(g.a, tx)) orelse return error.Discard;
             const my = (try gen.meaning(g.a, ty)) orelse return error.Discard;
             // Tweaked, it may hold a member twice.
-            if (my.twice != null) return error.Discard;
+            if (mx.twice != null or my.twice != null) return error.Discard;
             const equal = mx.eql(my);
             const count: []const u8 = if (equal) "1" else "2";
             const set = try g.fmt("#{{{s}\n}}", .{tx});
@@ -261,8 +288,15 @@ test "property: two ops are the second on the output of the first" {
     try gen.check(@src(), struct {
         fn law(g: *Gen) anyerror!void {
             const d = try g.doc(.{ .coll = true }, 1);
-            const first = try g.op(d.root());
-            const second = try g.op(d.root());
+            var first = try g.op(d.root());
+            var second = try g.op(d.root());
+            if (g.once(3)) {
+                // The second op on what a view gives, some of it twice.
+                const l = try g.lens(d.root(), 1);
+                const m = try g.lens(l.focus, 1);
+                first = try g.fmt("{s} (view (+> {s} it {s}))", .{ first, l.text, l.text });
+                second = try g.fmt("(update {s} {s}\n)", .{ m.text, try g.call(m.focus) });
+            }
             try g.note("first", first);
             try g.note("second", second);
             const between = try g.maybe(first, d.src);
