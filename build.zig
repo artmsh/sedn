@@ -33,10 +33,10 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(unit).step);
 
     // End to end: the installed binary against scratch files.
-    for ([_][]const u8{ "test/e2e.sh", "test/hook.sh", "test/files.sh" }) |script| {
+    for ([_][]const u8{ "test/e2e.sh", "test/hook.sh", "test/files.sh", "test/edn.sh", "test/large.sh", "test/docs.sh" }) |script| {
         const e2e = b.addSystemCommand(&.{"bash"});
         e2e.addFileArg(b.path(script));
-        e2e.addFileInput(b.path("test/lib.bash"));
+        for ([_][]const u8{ "test/lib.bash", "test/edn-table.txt", "README.md", "docs/GUIDE.md" }) |read| e2e.addFileInput(b.path(read));
         e2e.addFileArg(exe.getEmittedBin());
         test_step.dependOn(&e2e.step);
     }
