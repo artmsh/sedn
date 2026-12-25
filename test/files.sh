@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The command line, and what -i and --check do to files.
 #   test/files.sh PATH-TO-SEDN
-# shellcheck source=test/lib.sh
-. "$(dirname "$0")/lib.sh"
+# shellcheck source=test/lib.bash
+. "$(dirname "$0")/lib.bash"
 cd "$dir" || exit 2
 
 # run ARG...: sedn with ARG... and nothing on stdin; sets $out, $err and $rc

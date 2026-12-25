@@ -48,6 +48,10 @@ the program.
 | `-h`, `--help`, `--version` | Print the short reference; the version. |
 | `--` | End the options: what follows may begin with `-`. |
 
+Options may stand anywhere. With `--check` or `-f` every other argument is a file; otherwise the
+first is the program. `--edn` takes one form, with any comments around it, and a name can be bound
+once.
+
 ## Lenses
 
 The ops above address one place per path segment, and `*` and `{:k v}` are the only ways a path
@@ -111,13 +115,21 @@ change. A `delete` whose focus is a whole top-level form, as in `(delete (condit
 
 Without a file, or with `-`, the document is stdin and the result goes to stdout. `-i` writes
 the result back: to a temporary file beside the original and then a rename over it, so a reader
-sees the old bytes or the new ones. A symlink keeps pointing where it did, the file keeps its
-mode, a file the program did not change is not written at all, and a file that does not exist is
-an empty document (without `-i`, an error). `-i` refuses a program with `get-in` or `view`, which
-would replace the file with the selection.
+sees the old bytes or the new ones. The file keeps its mode, a file the program did not change is
+not written at all, and a file that does not exist is an empty document (without `-i`, an error);
+a new file gets the mode the umask leaves. A symlink keeps pointing where it did, and one whose
+target does not exist gets that target, if its directory is there. `-i` refuses a program with
+`get-in` or `view`, which would replace the file with the selection, and anything that is not a
+regular file.
+
+With several files `-i` reads and computes them all and writes all the temporary files before it
+renames the first, so an error in one leaves every file as it was. If a rename fails, the message
+names the files already written. The same file named twice, also through a link, is an error.
 
 `sedn --check FILE...` parses each file as strict EDN and exits 1 with `FILE:LINE:COL: message`
-for one that is not (unbalanced brackets, an odd map, a duplicate key, Clojure-only syntax).
+for one that is not (unbalanced brackets, an odd map, a duplicate key, Clojure-only syntax). A file
+it cannot read is reported too, the rest are still checked, and the exit status is 2. A message
+quotes at most 60 characters of the document and nothing past the end of the line.
 
 Exit status: 0 done, 1 `get-in` or `view` selected nothing or `--check` found a bad file, 2 error.
 
@@ -134,14 +146,22 @@ takes the place of the old one and the text around it does not move. sedn never 
 
 `sedn hook` is a PreToolUse hook for the Edit, Write and MultiEdit tools. It reads the tool
 call from stdin and, for a file named `*.edn` in any case, works out the text the call would leave
-behind:
+behind. The first of these rules that holds decides:
 
+- the same tokens as before: allowed, whatever the file holds, since only comments or whitespace
+  changed, which sedn has no ops for;
 - not valid EDN: denied, with the position;
 - the file is new, or was not valid EDN before: allowed (creating and repairing are what those
   tools are for);
-- the same tokens as before: allowed, since only comments or whitespace changed, which sedn has
-  no ops for;
 - otherwise denied, with the sedn commands that make such a change.
+
+The text is the one the Edit tool of Claude Code 2.1.358 was seen to leave, which is not always
+`old_string` replaced by `new_string`: it reads CRLF as LF, lets straight quotes match curly ones and
+then writes curly ones, takes a line end away with a deleted text, and writes the whole file when
+`old_string` is empty and the file is missing or blank. A later version can differ. Where the tool
+may write either kind of quote, the call is denied if either text breaks a rule. An `old_string` that
+is not in the file gets no decision, since the tool refuses it, and neither does input that sedn
+cannot read.
 
 In Claude Code's `settings.json`:
 
@@ -165,6 +185,9 @@ It does not see edits made from the shell (`sed -i`, a redirect).
 - `-i` puts a new file in the place of the old one: hard links part, extended attributes are lost,
   and a read-only file is replaced if its directory is writable.
 - There is no lock: of two `-i` runs on one file at once, one edit can be lost.
+- A run that is killed can leave its temporary file, `.sedn-PID-N.tmp`, beside the file it was
+  writing. It is safe to delete.
+- A file of 2 GiB or more is refused.
 - A byte order mark is a syntax error.
 - The column in a message counts bytes.
 - `--check`, and so the hook, refuses more than 512 levels of nesting. So does a lens write into a

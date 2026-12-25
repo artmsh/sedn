@@ -3,8 +3,8 @@
 #   test/hook.sh PATH-TO-SEDN
 # The Edit rows rest on what the Edit tool of Claude Code 2.1.358 did to files
 # with the same bytes.
-# shellcheck source=test/lib.sh
-. "$(dirname "$0")/lib.sh"
+# shellcheck source=test/lib.bash
+. "$(dirname "$0")/lib.bash"
 
 # call NAME allow|deny CONTENT TOOL INPUT: the decision on TOOL with INPUT (JSON
 # without file_path) for a file that holds CONTENT (printf %b; "-" for no file).

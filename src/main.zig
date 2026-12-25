@@ -23,7 +23,9 @@ const usage =
     \\
     \\Without FILE, or with -, the document is stdin. The result goes to stdout; -i writes
     \\it back to each FILE instead (through a temporary file and a rename, and only when
-    \\something changed). A file that does not exist is an empty document under -i.
+    \\something changed). A file that does not exist is an empty document under -i. An error
+    \\in one of several files leaves all of them as they were. Options may stand anywhere;
+    \\-- ends them.
     \\
     \\PROGRAM is one or more ops, run in order on every top-level form:
     \\
@@ -78,7 +80,8 @@ const usage =
     \\and escaped for you) or --edn NAME EDN (any form).
     \\
     \\  -i, --in-place    write the result back to each FILE
-    \\  -r, --raw         print a selected string as its characters, not as a literal
+    \\  -r, --raw         print a selected string as its characters, not as a literal;
+    \\                    -ir is -i -r
     \\  -f, --file FILE   read the program from FILE
     \\  -h, --help        this text
     \\      --version

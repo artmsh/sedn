@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end tests: the built binary against scratch files.
 #   test/e2e.sh PATH-TO-SEDN
-# shellcheck source=test/lib.sh
-. "$(dirname "$0")/lib.sh"
+# shellcheck source=test/lib.bash
+. "$(dirname "$0")/lib.bash"
 
 # --- stdin, stdout, exit status
 eq "stdin to stdout" '{:a 2}' "$(printf '{:a 1}' | "$sedn" '(update-in [:a] inc)')"
