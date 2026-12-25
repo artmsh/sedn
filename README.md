@@ -130,7 +130,8 @@ bad.edn:1:7: Duplicate key: :a
 
 Exit status: 0 done, 1 `get-in` or `view` selected nothing or `--check` found a bad file, 2 error.
 The [guide](docs/GUIDE.md) and `sedn --help` hold the full reference: path segments, functions,
-lenses and predicates, file handling and layout rules.
+lenses and predicates, file handling and layout rules. [docs/features.md](docs/features.md) gives
+the reason, origin and limits of each behaviour.
 
 ## Claude Code hook
 
