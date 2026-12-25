@@ -259,17 +259,38 @@ fn keywordName(f: Form) ?[]const u8 {
     return if (t.tag == .keyword) t.text[1..] else null;
 }
 
+/// A plain decimal integer in 64 bits: an index, or a number to calculate
+/// with. Not 010, which reads as 8, nor 0x1, 1N or 2r1.
 fn intOf(f: Form) ?i64 {
     const t = atomToken(f) orelse return null;
     if (t.tag != .integer) return null;
+    const digits = if (t.text[0] == '+' or t.text[0] == '-') t.text[1..] else t.text;
+    if (digits.len > 1 and digits[0] == '0') return null;
     return std.fmt.parseInt(i64, t.text, 10) catch null;
 }
 
-fn floatOf(f: Form) ?f64 {
-    const t = atomToken(f) orelse return null;
-    if (t.tag != .integer and t.tag != .float) return null;
-    return std.fmt.parseFloat(f64, t.text) catch null;
-}
+/// A number arithmetic takes: exact, or a finite float.
+const Num = union(enum) {
+    int: i64,
+    float: f64,
+
+    fn of(f: Form) ?Num {
+        if (intOf(f)) |n| return .{ .int = n };
+        const t = atomToken(f) orelse return null;
+        if (t.tag != .float) return null;
+        return switch (reader.parser.decodeFloat(t.text)) {
+            .float => |x| if (std.math.isFinite(x)) .{ .float = x } else null,
+            else => null,
+        };
+    }
+
+    fn asFloat(n: Num) f64 {
+        return switch (n) {
+            .int => |i| @floatFromInt(i),
+            .float => |x| x,
+        };
+    }
+};
 
 fn ratio(f: Form) bool {
     const t = atomToken(f) orelse return false;
@@ -445,14 +466,15 @@ fn pendingLess(_: void, x: Pending, y: Pending) bool {
     return x.r[0] > y.r[0];
 }
 
-/// Whether x is orig turned into a Coll, unchanged: the same text, so the
-/// gaps around it need no repair.
+/// Whether x is orig turned into a Coll or edited inside: it starts and ends
+/// with the same text, so the gaps around it need no repair.
 fn materializedFrom(x: Form, orig: Form) bool {
-    const o = switch (orig) {
-        .src => |v| v,
-        else => return false,
+    if (x != .coll or x.coll.head.len == 0) return false;
+    return switch (orig) {
+        .none => false,
+        .src => |o| x.coll.head.ptr == o.doc.src.ptr + o.doc.starts[o.tok],
+        .coll => |o| x.coll.head.ptr == o.head.ptr,
     };
-    return x == .coll and x.coll.head.len > 0 and x.coll.head.ptr == o.doc.src.ptr + o.doc.starts[o.tok];
 }
 
 const blank_chars = " \t\r\n,";
@@ -794,14 +816,16 @@ pub const Engine = struct {
 
     const Seg = union(enum) { wildcard, match, key, index: i64, member };
 
-    /// What a path segment means inside a collection of this kind.
-    fn classify(self: *Engine, seg: Form, kind: Kind) Error!Seg {
-        if (isSymbol(seg, "*")) return .wildcard;
+    /// What a path segment means inside a collection of this kind. As data, the
+    /// key a function was given, * and a map are keys like any other.
+    fn classify(self: *Engine, seg: Form, kind: Kind, data: bool) Error!Seg {
+        if (!data and isSymbol(seg, "*")) return .wildcard;
+        const selector = !data and kindOf(seg) == .map;
         switch (kind) {
             .map => return .key,
-            .set => return if (kindOf(seg) == .map) .match else .member,
+            .set => return if (selector) .match else .member,
             .vector, .list, .top => {
-                if (kindOf(seg) == .map) return .match;
+                if (selector) return .match;
                 if (intOf(seg)) |n| return .{ .index = n };
                 return self.fail("{s} is not an index into a {t}", .{ try self.textOf(seg), kind });
             },
@@ -885,7 +909,7 @@ pub const Engine = struct {
         const kind = kindOf(f);
         if (kind == .atom) return;
         var it = Kids.of(f).?;
-        const cls = self.classify(seg, kind) catch |e| {
+        const cls = self.classify(seg, kind, false) catch |e| {
             // A lens over what is not there names nothing.
             if (e == error.Fail and !self.create) return;
             return e;
@@ -1220,7 +1244,7 @@ pub const Engine = struct {
         };
         const rest = path[1..];
         switch (path[0]) {
-            .seg => |seg| return self.transformSeg(slot, seg, rest, leaf),
+            .seg => |seg| return self.transformSeg(slot, seg, rest, leaf, false),
             .when => |p| return if (try self.holds(p, slot.*)) self.transform(slot, rest, leaf) else .keep,
             .default => |d| return self.transform(slot, try mem.concat(self.a, Step, &.{ d.path, rest }), leaf),
             .both => |branches| {
@@ -1347,10 +1371,11 @@ pub const Engine = struct {
         return moved;
     }
 
-    /// transform where the next step is a PATH segment.
-    fn transformSeg(self: *Engine, slot: *Form, seg: Form, rest: []const Step, leaf: Leaf) Error!Outcome {
+    /// transform where the next step is a PATH segment, or, as data, the key a
+    /// function was given.
+    fn transformSeg(self: *Engine, slot: *Form, seg: Form, rest: []const Step, leaf: Leaf, data: bool) Error!Outcome {
         if (isNil(slot.*)) {
-            if (leaf == .delete or !self.create or isSymbol(seg, "*")) return .keep;
+            if (leaf == .delete or !self.create or (!data and isSymbol(seg, "*"))) return .keep;
             var v: Form = .none;
             _ = try self.transform(&v, rest, leaf);
             if (v == .none) return .keep;
@@ -1368,7 +1393,7 @@ pub const Engine = struct {
         const vi = try self.vals(c);
         const stride: usize = if (c.kind == .map) 2 else 1;
         if (vi.len % stride != 0) return self.oddMap();
-        const cls = self.classify(seg, c.kind) catch |e| {
+        const cls = self.classify(seg, c.kind, data) catch |e| {
             if (e == error.Fail and !self.create) return .keep;
             return e;
         };
@@ -1480,23 +1505,24 @@ pub const Engine = struct {
     /// transform on the value at item vidx of c, whose entry starts at item
     /// first. A removal goes through drop.
     fn applyAt(self: *Engine, c: *Coll, first: usize, vidx: usize, rest: []const Step, leaf: Leaf, gone: ?*Gone) Error!void {
+        const was = c.items.items[vidx].form;
         switch (try self.transform(&c.items.items[vidx].form, rest, leaf)) {
             .keep => {},
-            .replaced => fixGaps(c, vidx),
+            .replaced => if (!materializedFrom(c.items.items[vidx].form, was)) fixGaps(c, vidx),
             .delete => try self.drop(c, .{ @intCast(first), @intCast(vidx) }, gone),
         }
     }
 
-    fn one(self: *Engine, slot: *Form, key: *const Form, leaf: Leaf) Error!void {
-        const path = [1]Step{.{ .seg = key.* }};
-        _ = try self.transform(slot, &path, leaf);
+    /// assoc or dissoc of one key.
+    fn one(self: *Engine, slot: *Form, key: Form, leaf: Leaf) Error!void {
+        _ = try self.transformSeg(slot, key, &.{}, leaf, true);
     }
 
     fn mergeMap(self: *Engine, slot: *Form, m: Form) Error!void {
         var it = Kids.of(m).?;
         while (try it.next()) |k| {
             const v = (try it.next()) orelse return self.oddMap();
-            try self.one(slot, &k, .{ .set = v });
+            try self.one(slot, try self.qualified(nsOf(m), k), .{ .set = v });
         }
     }
 
@@ -1515,7 +1541,7 @@ pub const Engine = struct {
                     const k = try it.next();
                     const v = try it.next();
                     if (v == null or (try it.next()) != null) return self.fail("conj onto a map takes a map or a [key value] pair", .{});
-                    try self.one(slot, &k.?, .{ .set = v.? });
+                    try self.one(slot, k.?, .{ .set = v.? });
                 },
                 else => return self.fail("conj onto a map takes a map or a [key value] pair", .{}),
             },
@@ -1527,41 +1553,46 @@ pub const Engine = struct {
     fn arith(self: *Engine, slot: *Form, op: Arith, args: []const Form, unit: ?i64, name: []const u8) Error!void {
         if (unit == null and args.len == 0) return self.fail("{s} takes a number", .{name});
         if (unit != null and args.len != 0) return self.fail("{s} takes no arguments", .{name});
-        ints: {
-            var acc = intOf(slot.*) orelse break :ints;
-            if (unit) |u| {
-                acc = step(i64, op, acc, u) orelse return self.fail("{s}: integer overflow", .{name});
-            } else for (args) |x| {
-                const n = intOf(x) orelse break :ints;
-                acc = step(i64, op, acc, n) orelse return self.fail("{s}: integer overflow", .{name});
-            }
-            slot.* = try self.atom(try std.fmt.allocPrint(self.a, "{d}", .{acc}));
-            return;
-        }
-        var acc = floatOf(slot.*) orelse return self.fail("{s}: {s} is not a number", .{ name, try self.textOf(slot.*) });
+        var acc = try self.numOf(slot.*, name);
         if (unit) |u| {
-            acc = step(f64, op, acc, @floatFromInt(u)).?;
-        } else for (args) |x| {
-            const n = floatOf(x) orelse return self.fail("{s}: {s} is not a number", .{ name, try self.textOf(x) });
-            acc = step(f64, op, acc, n).?;
-        }
-        var text: []const u8 = try std.fmt.allocPrint(self.a, "{d}", .{acc});
-        // A float stays one: "3" would read back as an integer.
-        if (mem.findAny(u8, text, ".en") == null) text = try self.cat(&.{ text, ".0" });
+            acc = try self.step(op, acc, .{ .int = u }, name);
+        } else for (args) |x| acc = try self.step(op, acc, try self.numOf(x, name), name);
+        const text = switch (acc) {
+            .int => |n| try std.fmt.allocPrint(self.a, "{d}", .{n}),
+            .float => |x| text: {
+                const s = try std.fmt.allocPrint(self.a, "{d}", .{x});
+                // A float stays one: "3" would read back as an integer.
+                break :text if (mem.findScalar(u8, s, '.') == null) try self.cat(&.{ s, ".0" }) else s;
+            },
+        };
         slot.* = try self.atom(text);
     }
 
-    fn step(comptime T: type, op: Arith, x: T, y: T) ?T {
-        if (T == f64) return switch (op) {
-            .add => x + y,
-            .sub => x - y,
-            .mul => x * y,
+    fn numOf(self: *Engine, f: Form, name: []const u8) Error!Num {
+        if (Num.of(f)) |n| return n;
+        const t = atomToken(f);
+        if (t != null and (t.?.tag == .integer or t.?.tag == .float))
+            return self.fail("{s}: {s} is neither a decimal integer in 64 bits nor a finite float", .{ name, try self.textOf(f) });
+        return self.fail("{s}: {s} is not a number", .{ name, try self.textOf(f) });
+    }
+
+    /// Exact while both are integers, as Clojure's: a float makes the rest floats.
+    fn step(self: *Engine, op: Arith, x: Num, y: Num, name: []const u8) Error!Num {
+        if (x == .int and y == .int) {
+            const n = switch (op) {
+                .add => std.math.add(i64, x.int, y.int),
+                .sub => std.math.sub(i64, x.int, y.int),
+                .mul => std.math.mul(i64, x.int, y.int),
+            } catch return self.fail("{s}: integer overflow", .{name});
+            return .{ .int = n };
+        }
+        const v = switch (op) {
+            .add => x.asFloat() + y.asFloat(),
+            .sub => x.asFloat() - y.asFloat(),
+            .mul => x.asFloat() * y.asFloat(),
         };
-        return switch (op) {
-            .add => std.math.add(T, x, y) catch null,
-            .sub => std.math.sub(T, x, y) catch null,
-            .mul => std.math.mul(T, x, y) catch null,
-        };
+        if (!std.math.isFinite(v)) return self.fail("{s}: the result is past what a float holds", .{name});
+        return .{ .float = v };
     }
 
     fn strOf(self: *Engine, slot: *Form, args: []const Form) Error!void {
@@ -1619,9 +1650,9 @@ pub const Engine = struct {
             .assoc => {
                 if (args.len == 0 or args.len % 2 != 0) return self.fail("assoc takes key value pairs", .{});
                 var i: usize = 0;
-                while (i < args.len) : (i += 2) try self.one(slot, &args[i], .{ .set = args[i + 1] });
+                while (i < args.len) : (i += 2) try self.one(slot, args[i], .{ .set = args[i + 1] });
             },
-            .dissoc => for (args) |*k| try self.one(slot, k, .delete),
+            .dissoc => for (args) |k| try self.one(slot, k, .delete),
             .conj => for (args) |x| try self.conj(slot, x),
             .into => for (args) |x| {
                 if (isNil(x)) continue;
@@ -2093,14 +2124,15 @@ pub const Engine = struct {
             var gone: Gone = .empty;
             for (vi) |i| {
                 outs.clearRetainingCapacity();
-                const outcome = try self.run(prog, t.items.items[i].form, &outs);
+                const was = t.items.items[i].form;
+                const outcome = try self.run(prog, was, &outs);
                 if (outs.items.len == 0) {
                     // A delete took the whole form.
                     try gone.append(self.a, .{ i, i });
                     continue;
                 }
                 t.items.items[i].form = outs.items[0];
-                if (outcome == .replaced and outs.items[0] != .coll) fixGaps(t, i);
+                if (outcome == .replaced and !materializedFrom(outs.items[0], was)) fixGaps(t, i);
             }
             mem.reverse([2]u32, gone.items);
             try self.removeRanges(t, gone.items);
