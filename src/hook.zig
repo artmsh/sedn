@@ -66,7 +66,8 @@ pub const Edit = struct {
 ///   - in a file with a CRLF, when only blanks stand between the new text and the
 ///     line end after it, or the end of the file, the CRs among them go, unless
 ///     whole lines were replaced by whole lines;
-///   - an empty old_string writes a file that is missing, empty or blank.
+///   - an empty old_string writes a file that is missing, empty or blank;
+///   - a new_string that is old_string is refused.
 pub const Simulation = struct {
     a: Allocator,
     /// Write the quotes of new_string curly where the tool does. Another version
@@ -77,6 +78,7 @@ pub const Simulation = struct {
 
     /// The text after e; null when e does not apply (the tool reports that itself).
     pub fn apply(s: *Simulation, text: ?[]const u8, e: Edit) Allocator.Error!?[]const u8 {
+        if (mem.eql(u8, e.old, e.new)) return null;
         if (e.old.len == 0) return if (text == null or isBlank(text.?)) e.new else null;
         const t = text orelse return null;
         // The tool finds no CRLF of old_string in a file; read as LF it would.

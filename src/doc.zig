@@ -206,6 +206,8 @@ fn joins(tag: Tag, next: Tag) bool {
     }
     return switch (next) {
         .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .string => false,
+        // A backslash ends any other atom, and not a character: \a\b is nothing Clojure reads.
+        .character => tag == .character,
         else => true,
     };
 }

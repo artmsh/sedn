@@ -165,8 +165,7 @@
               (let [sep (:text (first between)) comma (re-find #"(?s)^.*," (:text final))
                     own (re-find #"[^,]*$" sep)
                     after-comma (when comma (str comma (if (= "" own) " " own)))]
-                (for [[i g] (map-indexed vector new)
-                      :when (not (or (= (:text g) sep) (and (= 0 i) (= (:text g) after-comma))))]
+                (for [g new :when (not (#{sep after-comma} (:text g)))]
                   [:added-separator (pr-str sep '-> (:text g))])))
             (when (and (clean? final) (not (str/includes? (:text final) ",")) (not= (:text final) (:text (peek gb))))
               [[:closer-moved (pr-str (:text final) '-> (:text (peek gb)))]]))))))))

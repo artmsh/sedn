@@ -195,9 +195,9 @@ The text is the one the Edit tool of Claude Code 2.1.358 was seen to leave, whic
 line into LF, lets straight quotes match curly ones and then writes curly ones, takes a line end away
 with a deleted text, and writes the whole file when `old_string` is empty and the file is missing or
 blank. A later version can differ. Where the tool may write either kind of quote, the call is denied
-if either text breaks a rule. An `old_string` that is not in the file gets no decision, since the tool
-refuses it, and neither does input that sedn cannot read. As in the tools, white space at the ends of
-`file_path` does not count.
+if either text breaks a rule. An `old_string` that is not in the file, or is the same as
+`new_string`, gets no decision, since the tool refuses it, and neither does input that sedn cannot
+read. As in the tools, white space at the ends of `file_path` does not count.
 
 In a file with a character literal that runs into a comment or a string (`\a;why`), which sedn's lexer
 reads as one token, the first rule never holds. A space after the character helps.

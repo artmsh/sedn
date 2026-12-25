@@ -1172,8 +1172,9 @@ test "a character outside ASCII is the character" {
     try table(&.{
         .{ .p = "(update-in [0] str \"x\")", .i = "[\\\xc3\xa9]", .w = "[\"\xc3\xa9x\"]", .unread = true },
         .{ .p = "(update-in [] str)", .i = "\\\xf0\x9f\x98\x80", .w = "\"\xf0\x9f\x98\x80\"", .unread = true },
-        .{ .p = "(assoc-in [\\" ++ "u00e9] 2)", .i = "{\\\xc3\xa9 1}", .w = "{\\\xc3\xa9 2}", .unread = true },
     });
+    // Another spelling of a key that is there is refused for it as for any other.
+    try fails("(assoc-in [\\" ++ "u00e9] 2)", "{\\\xc3\xa9 1}", "reads the same as the key");
 }
 
 test "a refusal of atoms that touch names them" {

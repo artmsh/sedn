@@ -473,7 +473,20 @@ fn isInt(f: Form) bool {
 /// The character a character literal stands for.
 fn charOf(f: Form) ?u21 {
     const t = atomToken(f) orelse return null;
-    return if (t.tag == .character) reader.parser.decodeCharacter(t.text) else null;
+    return if (t.tag == .character) charIn(t.text) else null;
+}
+
+/// What the literal text stands for, one outside ASCII too, which clz-reader has no value for.
+fn charIn(text: []const u8) ?u21 {
+    if (reader.parser.decodeCharacter(text)) |ch| return ch;
+    if (text.len < 3 or text[1] < 0x80) return null;
+    const n = std.unicode.utf8ByteSequenceLength(text[1]) catch return null;
+    return if (n == text.len - 1) std.unicode.utf8Decode(text[1..]) catch null else null;
+}
+
+/// Whether the last token of f is a character. A ; right after it would be read as part of it.
+fn endsInChar(f: Form) bool {
+    return f == .src and f.src.doc.tags[f.src.end - 1] == .character;
 }
 
 fn stringBody(f: Form) ?[]const u8 {
@@ -695,9 +708,12 @@ pub const Engine = struct {
             .src => |s| try out.add(self.a, s.text()),
             .coll => |c| {
                 try out.add(self.a, c.head);
-                for (c.items.items) |it| {
+                const items = c.items.items;
+                for (items, 0..) |it, i| {
                     try out.add(self.a, it.gap);
                     try self.render(it.form, out);
+                    const after = if (i + 1 < items.len) items[i + 1].gap else c.tail;
+                    if (after.len > 0 and after[0] == ';' and endsInChar(it.form)) try out.add(self.a, " ");
                 }
                 try out.add(self.a, c.tail);
                 try out.add(self.a, c.close);
@@ -1425,7 +1441,7 @@ pub const Engine = struct {
                 .big_decimal => |s| try self.cat(&.{ "m", s }),
                 .invalid => t.text,
             },
-            .character => if (p.decodeCharacter(t.text)) |ch| try std.fmt.allocPrint(self.a, "c{d}", .{ch}) else t.text,
+            .character => if (charIn(t.text)) |ch| try std.fmt.allocPrint(self.a, "c{d}", .{ch}) else t.text,
             .string => if (p.Parser.unescape(self.a, t.text[1 .. t.text.len - 1])) |u| try self.cat(&.{ "s", u }) else |_| t.text,
             else => atomText(f),
         } else atomText(f);

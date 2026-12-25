@@ -149,7 +149,7 @@
      m]))
 
 
-(defn- unindented [s] (str/replace s #"(?m)^[ \t]+" ""))
+(defn- unindented [s] (str/replace (str/replace s "\r\n" "\n") #"(?m)^[ \t]+" ""))
 
 (defn- judge*
   [{:keys [doc ops bind sep]}]
@@ -188,9 +188,10 @@
                      (not (and (= (str/trimr cur) (str/trimr (:out whole))) (empty? (e/forms (e/parse cur)))))
                      ;; a selection is printed, so the next op in a run of its own meets other text
                      (not-any? selects? (butlast ops)))
-            ;; after an earlier op on the same line the indentation is not said
+            ;; after an earlier op on the same line the indentation is not said, nor is which line end
+            ;; a new line gets when that op brought in another one
             (if (= (unindented cur) (unindented (:out whole)))
-              (when model/*seen* (swap! model/*seen* update [:unsaid "indentation after an earlier op on the line"] (fnil inc 0)))
+              (when model/*seen* (swap! model/*seen* update [:unsaid "indentation or line end after an earlier op"] (fnil inc 0)))
               (add :steps [[:steps-differ cur (:out whole)]])))
           (nil? (strict cur)) nil
           ;; a delete of every form leaves nothing for the ops after it, while a run of their own
@@ -301,7 +302,7 @@
   [s]
   (let [bad? (fn bad? [n] (or (and (= :atom (:t n)) (= \' (.charAt ^String s (:s n))))
                               (some bad? (concat (:items n) (keep n [:form :meta])))))]
-    (or (str/includes? s "#^")
+    (or (str/includes? s "#^") (re-find #"#_[\s,]*#_[\s,]*'" s)
         (try (bad? (e/parse s)) (catch Exception ex (= "a map is missing" (ex-message ex)))))))
 
 (defn- reason
