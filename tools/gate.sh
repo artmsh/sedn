@@ -41,15 +41,28 @@ root=$(git rev-parse --show-toplevel) && cd "$root" || exit 1
 versions || exit 1
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/sedn-checks.XXXXXX") && tmp=$(cd "$tmp" && pwd -P) || exit 1
 jobs_started=()
-unfinished() {
-  local name
+# report: the output of every check, then a line for each and, for the red ones, the end of their output.
+report() {
+  local name what
+  for name in "${jobs_started[@]}"; do echo "== $name"; cat "$tmp/$name.log"; done
+  echo "-- summary"
+  red=0
   for name in "${jobs_started[@]}"; do
-    [ -e "$tmp/$name.rc" ] || { echo "== $name"; tail -n 15 "$tmp/$name.log"; echo "FAILED $name: not finished when the run was stopped"; }
+    what=$(paste -sd, - <"$tmp/$name.detail" 2>/dev/null | sed 's/,\([^ ]\)/, \1/g')
+    case $(cat "$tmp/$name.rc" 2>/dev/null) in
+      0) echo "PASSED $name: $what"; continue ;;
+      '') what="did not finish" ;;
+    esac
+    red=1
+    echo "FAILED $name: $what"
+    grep -vE '^(ok |info\(verbose\)|$)' "$tmp/$name.log" | tail -n 40 | sed 's/^/  /'
   done
+  cat "$tmp"/*.skipped 2>/dev/null | sed 's/^/SKIPPED /'
+  cat "$tmp"/*.notrun 2>/dev/null | sed 's/^/NOT RUN /'
 }
 trap 'rm -rf "$tmp"' EXIT
 # shellcheck disable=SC2046 # a list of pids
-trap 'trap - TERM INT; unfinished; kill $(jobs -p) 2>/dev/null; exit 143' TERM INT
+trap 'trap - TERM INT; report; kill $(jobs -p) 2>/dev/null; exit 143' TERM INT
 
 # The files git knows or would add, one a line.
 list() { git -c core.quotePath=false ls-files -co --exclude-standard -- "$@" | sort -u | while IFS= read -r f; do [ ! -f "$f" ] || echo "$f"; done; }
@@ -90,9 +103,9 @@ zig_steps() {
     [ "$step" != test ] || seen=1
     out=$tmp/step-$step.log
     echo "--- zig build $step"
-    zig build "$step" --summary all --verbose >"$out" 2>&1
-    rc=$?
-    cat "$out"
+    # tee, so that a run that is stopped shows how far it came
+    zig build "$step" --summary all --verbose --test-timeout 300s 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
     [ $rc = 0 ] || fail "zig build $step (exit $rc)"
     unit=$(sed -n 's/^Build Summary: .*; \([0-9]*\)\/[0-9]* tests passed.*/\1/p' "$out")
     shell=$(grep -c '^ok ' "$out")
@@ -160,9 +173,8 @@ release() {
     [ -e "$script" ] || continue
     found=1 out=$tmp/release-$(basename "$script").log
     echo "--- $script against $ARTIFACT"
-    bash "$script" "$OUT/$ARTIFACT" >"$out" 2>&1
-    rc=$?
-    cat "$out"
+    bash "$script" "$OUT/$ARTIFACT" 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
     skips "$out"
     n=$(grep -c '^ok ' "$out"); total=$((total + n))
     [ $rc = 0 ] || fail "$script against the release binary (exit $rc)"
@@ -179,9 +191,8 @@ gate() {
     [ -e "$script" ] || continue
     out=$tmp/gate-$(basename "$script").log
     echo "--- $script"
-    bash "$script" >"$out" 2>&1
-    rc=$?
-    cat "$out"
+    bash "$script" 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
     skips "$out"
     n=$(grep -c '^ok ' "$out"); total=$((total + n))
     [ $rc = 0 ] || fail "$script (exit $rc)"
@@ -214,19 +225,5 @@ start release release
 start gate gate
 wait
 
-for name in "${jobs_started[@]}"; do echo "== $name"; cat "$tmp/$name.log"; done
-echo "-- summary"
-red=0
-for name in "${jobs_started[@]}"; do
-  what=$(paste -sd, - <"$tmp/$name.detail" 2>/dev/null | sed 's/,\([^ ]\)/, \1/g')
-  if [ "$(cat "$tmp/$name.rc" 2>/dev/null)" = 0 ]; then
-    echo "PASSED $name: $what"
-  else
-    red=1
-    echo "FAILED $name: $what"
-    grep -vE '^(ok |info\(verbose\)|$)' "$tmp/$name.log" | tail -n 40 | sed 's/^/  /'
-  fi
-done
-cat "$tmp"/*.skipped 2>/dev/null | sed 's/^/SKIPPED /'
-cat "$tmp"/*.notrun 2>/dev/null | sed 's/^/NOT RUN /'
+report
 exit $red
