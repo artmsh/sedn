@@ -649,6 +649,282 @@ test "a value put after its neighbour with no space between keeps apart when edi
     });
 }
 
+test "a new key that reads as one already there is refused" {
+    try table(&.{
+        .{ .p = "(assoc-in [1] :b)", .i = "{0x1 :a}" },
+        .{ .p = "(assoc-in [1] :b)", .i = "{+1 :a}" },
+        .{ .p = "(assoc-in [1N] :b)", .i = "{1 :a}" },
+        .{ .p = "(assoc-in [\"a\"] :b)", .i = "{\"\\u0061\" :a}" },
+        .{ .p = "(assoc-in [(1 2)] :b)", .i = "{[1 2] :a}" },
+        .{ .p = "(assoc-in [1.00] :b)", .i = "{1.0 :a}" },
+        .{ .p = "(assoc-in [#{+1 2}] :b)", .i = "{#{1 2} :a}" },
+        .{ .p = "(assoc 1 :b)", .i = "{0x1 :a}" },
+        .{ .p = "(merge {1 :b})", .i = "{0x1 :a}" },
+        .{ .p = "(conj {1 :b})", .i = "{0x1 :a}" },
+        .{ .p = "(conj [1 :b])", .i = "{0x1 :a}" },
+        .{ .p = "(into {1 :b})", .i = "{0x1 :a}" },
+        .{ .p = "(merge {1 :x} {+1 :y})", .i = "{}" },
+        .{ .p = "(assoc-in [1 :x] :b)", .i = "{0x1 {}}" },
+        .{ .p = "(assoc-in [:_/x] 2)", .i = "#:db{:_/x 1}" },
+        .{ .p = "(assoc-in [1/2] :b)", .i = "{2/4 :a}" },
+        .{ .p = "(assoc-in [\\a] :b)", .i = "{\\u0061 :a}" },
+        .{ .p = "(assoc-in [##Inf] :b)", .i = "{1e1000 :a}" },
+        .{ .p = "(assoc-in [{:db/x 1}] :b)", .i = "{#:db{:x 1} :a}" },
+        .{ .p = "(assoc-in [2/1] :b)", .i = "{2 :a}" },
+        .{ .p = "(assoc-in [#a 1] :b)", .i = "{#b 1 :a}", .w = "{#b 1 :a #a 1 :b}" },
+        .{ .p = "(assoc-in [\"b\"] :b)", .i = "{\"\\u0061\" :a}", .w = "{\"\\u0061\" :a \"b\" :b}" },
+        .{ .p = "(assoc-in [1.0] :b)", .i = "{1 :a}", .w = "{1 :a 1.0 :b}" },
+        .{ .p = "(merge {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 1 :b})", .i = "{0x1 :a}" },
+        .{ .p = "(merge {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :a 2})", .i = "{:a 1 :k3 :old}", .w = "{:a 2 :k3 3 :k0 0 :k1 1 :k2 2 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9}" },
+        .{ .p = "(merge #:db{:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9})", .i = "#:db{:k3 :old}", .w = "#:db{:k3 3 :k0 0 :k1 1 :k2 2 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9}" },
+        .{ .p = "(assoc-in [+1] :c)", .i = "{1 :a +1 :b}", .w = "{1 :a +1 :c}", .dup = true },
+    });
+}
+
+test "conj and into add no member the set already holds" {
+    try table(&.{
+        .{ .p = "(conj +1)", .i = "#{ 1 }", .w = "#{ 1 }" },
+        .{ .p = "(conj \"a\")", .i = "#{\"\\u0061\"}", .w = "#{\"\\u0061\"}" },
+        .{ .p = "(conj (1 2))", .i = "#{[1 2]}", .w = "#{[1 2]}" },
+        .{ .p = "(into [1 0x1])", .i = "#{1N}", .w = "#{1N}" },
+        .{ .p = "(into [2 +2])", .i = "#{1}", .w = "#{1 2}" },
+        .{ .p = "(conj 1.0)", .i = "#{1}", .w = "#{1 1.0}" },
+        .{ .p = "(conj 1/2 \\a)", .i = "#{2/4 \\u0061}", .w = "#{2/4 \\u0061}" },
+        .{ .p = "(conj #{+2 1})", .i = "#{#{1 2}}", .w = "#{#{1 2}}" },
+        .{ .p = "(into [10 11 12 13 14 15 16 17 18 19 +10 0xB 20])", .i = "#{12 1}", .w = "#{12 1 10 11 13 14 15 16 17 18 19 20}" },
+        .{ .p = "(conj 2)", .i = "#{1 +1}", .w = "#{1 +1 2}", .dup = true },
+        .{ .p = "(into [10 11 12 13 14 15 16 17 18 19])", .i = "#{1 +1}", .w = "#{1 +1 10 11 12 13 14 15 16 17 18 19}", .dup = true },
+    });
+}
+
+test "a program value with a key or a member twice is refused once its names are bound" {
+    try table(&.{
+        .{ .p = "(assoc-in [:m] {$k 1 :a 2})", .i = "{}", .binds = &.{.{ "k", ":a" }} },
+        .{ .p = "(assoc-in [:m] #{$k 1})", .i = "{}", .binds = &.{.{ "k", "+1" }} },
+        .{ .p = "(assoc-in [:m] {$k 1 $j 2})", .i = "{}", .binds = &.{ .{ "k", "1" }, .{ "j", "0x1" } } },
+        .{ .p = "(assoc-in [:m] {1 :a 1N :b})", .i = "{}" },
+        .{ .p = "(assoc-in [:m] [{:x #{[1] (1)}}])", .i = "{}" },
+        .{ .p = "(assoc-in [:m] {$k 1 :a 2})", .i = "{}", .w = "{:m {:b 1 :a 2}}", .binds = &.{.{ "k", ":b" }} },
+        .{ .p = "(assoc-in [:m] {$k 1 $j 2})", .i = "{}", .w = "{:m {1 1 2 2}}", .binds = &.{ .{ "k", "1" }, .{ "j", "2" } } },
+    });
+}
+
+test "a key or a member twice in the input passes through when nothing touches it" {
+    try table(&.{
+        .{ .p = "(assoc-in [:b] 2)", .i = "{1 :a +1 :c :b 1}", .w = "{1 :a +1 :c :b 2}", .dup = true },
+        .{ .p = "(update [{:id 1}] assoc :x 1)", .i = "#{1 +1 {:id 1}}", .w = "#{1 +1 {:id 1 :x 1}}", .dup = true },
+        .{ .p = "(update (*> all-keys (conditionally #{:b})) (put :c))", .i = "{:a 1 :a 2 :b 3}", .w = "{:a 1 :a 2 :c 3}", .dup = true },
+        .{ .p = "(update [:x] (put :y))", .i = "#{1 +1 :x}", .w = "#{1 +1 :y}", .dup = true },
+        .{ .p = "(update (only string?) str \"x\")", .i = "#{1 +1 :a}", .w = "#{1 +1 :a}", .dup = true },
+        .{ .p = "(update each identity)", .i = "#{1 +1}", .w = "#{1 +1}", .dup = true },
+        .{ .p = "(delete (only nil?))", .i = "#{1 +1 2}", .w = "#{1 +1 2}", .dup = true },
+        .{ .p = "(update (*> all-keys (conditionally string?)) str \"x\")", .i = "{:a 1 :a 2}", .w = "{:a 1 :a 2}", .dup = true },
+        .{ .p = "(update all-values identity)", .i = "{[1] 1 [1] 2}", .w = "{[1] 1 [1] 2}", .dup = true },
+        .{ .p = "(update [:zz] (put 1))", .i = "#{1 +1}", .w = "#{1 +1}", .dup = true },
+        .{ .p = "(update (*> each (conditionally map?) (in [:zz])) inc)", .i = "#{1 +1 {}}", .w = "#{1 +1 {}}", .dup = true },
+        .{ .p = "(delete (*> each [:x]))", .i = "#{1 +1 {:x 1 :y 2}}", .w = "#{1 +1 {:y 2}}", .dup = true },
+        .{ .p = "(update (only #{+1}) (put 2))", .i = "#{1 +1 2}", .w = "#{1 2}", .dup = true },
+    });
+}
+
+test "conj onto a list puts the new element after a leading comment, laid out as the others" {
+    try table(&.{
+        .{ .p = "(conj 0)", .i = "(1 2)", .w = "(0 1 2)" },
+        .{ .p = "(conj 0)", .i = "(\n 1\n 2)", .w = "(\n 0\n 1\n 2)" },
+        .{ .p = "(conj 0)", .i = "( ; head\n 1 2)", .w = "( ; head\n 0 1 2)" },
+        .{ .p = "(conj 0)", .i = "(;; first\n 1\n ;; second\n 2)", .w = "(;; first\n 0\n 1\n ;; second\n 2)" },
+        .{ .p = "(conj 0)", .i = "(1\n 2\n 3)", .w = "(0\n 1\n 2\n 3)" },
+        .{ .p = "(conj 0)", .i = "(1, 2)", .w = "(0, 1, 2)" },
+        .{ .p = "(conj 0)", .i = "(1 ; one\n 2)", .w = "(0\n 1 ; one\n 2)" },
+        .{ .p = "(conj 0)", .i = "(\n 1 2)", .w = "(\n 0 1 2)" },
+        .{ .p = "(conj 0)", .i = "(1)", .w = "(0 1)" },
+        .{ .p = "(conj 0)", .i = "(1\n )", .w = "(0\n 1\n )" },
+        .{ .p = "(conj 0)", .i = "(#_x 1)", .w = "(0 #_x 1)" },
+        .{ .p = "(conj 1 2)", .i = "()", .w = "(2 1)" },
+        .{ .p = "(into [1 2 3])", .i = "(\n  0)", .w = "(\n  3\n  2\n  1\n  0)" },
+        .{ .p = "(conj 0)", .i = "( ; head\n 1\n )", .w = "( ; head\n 0\n 1\n )" },
+    });
+}
+
+test "into, first, last, keys: entries and keys as Clojure gives them" {
+    try table(&.{
+        .{ .p = "(into [2 3] (4))", .i = "[1]", .w = "[1 2 3 4]" },
+        .{ .p = "(into [2 3])", .i = "(1)", .w = "(3 2 1)" },
+        .{ .p = "(into [1 2])", .i = "#{1}", .w = "#{1 2}" },
+        .{ .p = "(into {:b 2 :c 3})", .i = "{:a 1}", .w = "{:a 1 :b 2 :c 3}" },
+        .{ .p = "(into [[:b 2]])", .i = "{:a 1}", .w = "{:a 1 :b 2}" },
+        .{ .p = "(into {:b 2 :c 3})", .i = "[1]", .w = "[1 [:b 2] [:c 3]]" },
+        .{ .p = "(into {:b 2})", .i = "#{1}", .w = "#{1 [:b 2]}" },
+        .{ .p = "(into nil)", .i = "[1]", .w = "[1]" },
+        .{ .p = "(into 5)", .i = "[1]" },
+        .{ .p = "(keys)", .i = "{:a 1 #_x :b 2}", .w = "[:a :b]" },
+        .{ .p = "(vals)", .i = "{:a 1 :b [2]}", .w = "[1 [2]]" },
+        .{ .p = "(count)", .i = "{:a 1 :b 2}", .w = "2" },
+        .{ .p = "(count)", .i = "[1 #_2 3]", .w = "2" },
+        .{ .p = "(count)", .i = "nil", .w = "0" },
+        .{ .p = "(first)", .i = "[1 2]", .w = "1" },
+        .{ .p = "(last)", .i = "(1 2)", .w = "2" },
+        .{ .p = "(first)", .i = "{:a 1 :b 2}", .w = "[:a 1]" },
+        .{ .p = "(last)", .i = "{:a 1 :b 2}", .w = "[:b 2]" },
+        .{ .p = "(keys)", .i = "#:db{:host 1 :_/x 2 :o/y 3 s 4}", .w = "[:db/host :x :o/y db/s]" },
+        .{ .p = "(first)", .i = "#:db{:host 1}", .w = "[:db/host 1]" },
+        .{ .p = "(update-in [:a] first)", .i = "{:a []}", .w = "{:a nil}" },
+        .{ .p = "(count)", .i = "#q [1 2]", .w = "2" },
+        .{ .p = "(keys)", .i = "[1]" },
+        .{ .p = "(count)", .i = "5" },
+        .{ .p = "(into #:db{:a 1})", .i = "[]", .w = "[[:db/a 1]]" },
+        .{ .p = "(update-in [:v] into {:a 1})", .i = "{}", .w = "{:v [[:a 1]]}" },
+        .{ .p = "(last)", .i = "#:db{:a 1 s 2}", .w = "[db/s 2]" },
+        .{ .p = "(first)", .i = "{}", .w = "nil" },
+        .{ .p = "(get-in [:m]) (first) (first)", .i = "{:m {:a 1}}", .w = ":a\n" },
+        .{ .p = "(update each last)", .i = "{:a 1}" },
+    });
+}
+
+test "a function refuses arguments it does not take" {
+    try table(&.{
+        .{ .p = "(update-in [:a] not 1)", .i = "{:a true}" },
+        .{ .p = "(count 1)", .i = "[1]" },
+        .{ .p = "(sort >)", .i = "[1 2]" },
+        .{ .p = "(keys :a)", .i = "{:a 1}" },
+        .{ .p = "(vals 1)", .i = "{:a 1}" },
+        .{ .p = "(first 2)", .i = "[1 2]" },
+        .{ .p = "(last 2)", .i = "[1 2]" },
+        .{ .p = "(identity 1)", .i = "[1 2]" },
+        .{ .p = "(update [:zz] sort >)", .i = "{}" },
+        .{ .p = "(update [:zz] (count 1))", .i = "{}" },
+    });
+}
+
+test "a bound name stands anywhere in a program" {
+    try table(&.{
+        .{ .p = "(assoc-in [:a] #inst $d)", .i = "{}", .w = "{:a #inst \"2020-01-01\"}", .binds = &.{.{ "d", "\"2020-01-01\"" }} },
+        .{ .p = "(assoc-in [:a] ^{:doc $d} {:x 1})", .i = "{}", .w = "{:a ^{:doc \"t\"} {:x 1}}", .binds = &.{.{ "d", "\"t\"" }} },
+        .{ .p = "(assoc-in [:a] ^$m [1])", .i = "{}", .w = "{:a ^:k [1]}", .binds = &.{.{ "m", ":k" }} },
+        .{ .p = "(assoc-in [:a] #tag [$d])", .i = "{}", .w = "{:a #tag [\"t\"]}", .binds = &.{.{ "d", "\"t\"" }} },
+        .{ .p = "(assoc-in [:a] $nope)", .i = "{}" },
+        .{ .p = "(assoc-in [:a] [1 {:b $nope}])", .i = "{}" },
+        .{ .p = "(assoc-in [:a] $v)", .i = "{}", .w = "{:a $x}", .binds = &.{.{ "v", "$x" }} },
+        .{ .p = "(assoc-in [:a] \"$v\")", .i = "{}", .w = "{:a \"$v\"}", .binds = &.{.{ "v", "1" }} },
+        .{ .p = "(assoc-in [:a] [1 #_$nope])", .i = "{}", .w = "{:a [1 #_$nope]}" },
+        .{ .p = "(assoc-in [:a] #inst $nope)", .i = "{}" },
+        .{ .p = "(assoc-in [:a] ^{:doc $nope} {:x 1})", .i = "{}" },
+        .{ .p = "(assoc-in [:a] #foo [#bar $d])", .i = "{}", .w = "{:a #foo [#bar \"t\"]}", .binds = &.{.{ "d", "\"t\"" }} },
+        .{ .p = "(assoc-in [:a] '$x)", .i = "{}", .w = "{:a '1}", .binds = &.{.{ "x", "1" }} },
+        .{ .p = "(assoc-in [:a] ^$m x)", .i = "{}", .binds = &.{.{ "m", "5" }} },
+        .{ .p = "(assoc-in [:a] ^$m x)", .i = "{}", .w = "{:a ^{:k 1} x}", .binds = &.{.{ "m", "{:k 1}" }} },
+        .{ .p = "(assoc-in [:a] #$t [1])", .i = "{}", .binds = &.{.{ "t", "x" }} },
+        .{ .p = "(assoc-in [:a] [\"x\"$n\"y\"])", .i = "{}", .w = "{:a [\"x\" 1 \"y\"]}", .binds = &.{.{ "n", "1" }} },
+        .{ .p = "(assoc-in [:a] [$n #_($n $nope) ; $nope\n 2])", .i = "{}", .w = "{:a [1 #_($n $nope) ; $nope\n 2]}", .binds = &.{.{ "n", "1" }} },
+        .{ .p = "(assoc-in [:a] $v)", .i = "{}", .w = "{:a [1 ; one\n 2]}", .binds = &.{.{ "v", "[1 ; one\n 2]" }} },
+        .{ .p = "(assoc-in [$k $k] $k)", .i = "{}", .w = "{x {x x}}", .binds = &.{.{ "k", "x" }} },
+    });
+}
+
+test "a path of more than 512 segments is refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const forms = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "(assoc-in [", ":a ", "] 1)" },
+        .{ "(get-in [", ":a ", "])" },
+        .{ "(dissoc-in [", ":a ", "])" },
+        .{ "(update (*> ", "each ", ") inc)" },
+        .{ "(view (+> it (*> ", "[:a] ", ")))" },
+        .{ "(view (in [", ":a ", "] 1))" },
+    };
+    for (forms) |f| for ([_]struct { usize, bool }{ .{ 500, true }, .{ 513, false }, .{ 100_000, false } }) |n| {
+        var e: Engine = .{ .a = a };
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, f[0]);
+        for (0..n[0]) |_| try text.appendSlice(a, f[1]);
+        try text.appendSlice(a, f[2]);
+        const got = e.runText(text.items, "{}");
+        if (n[1]) {
+            _ = try got;
+        } else {
+            if (got) |_| return error.ExpectedFailure else |err| try testing.expectEqual(error.Fail, err);
+            try testing.expect(std.mem.find(u8, e.msg, "512") != null);
+        }
+    };
+}
+
+test "lenses: a symbol a #:ns map writes as _/nil is not nil" {
+    try table(&.{
+        .{ .p = "(delete (select-entries [nil]))", .i = "#:db{_/nil 1 nil 2}", .w = "#:db{_/nil 1}" },
+        .{ .p = "(get-in [nil])", .i = "#:db{_/nil 1}", .w = "" },
+        .{ .p = "(view (select-entries [nil]))", .i = "#:db{_/nil 1 nil 2}", .w = "[nil 2]\n" },
+        .{ .p = "(merge #:db{_/nil 1})", .i = "{}" },
+    });
+}
+
+test "lenses: renamed keys are checked once the op is done, in what is left" {
+    try table(&.{
+        .{ .p = "(update (+> (*> all-keys (conditionally #{1})) (*> all-keys (conditionally #{+2}))) inc)", .i = "{1 :a +2 :b}", .w = "{2 :a 3 :b}" },
+        .{ .p = "(delete (+> (*> [:x] all-keys [0]) [:x]))", .i = "{:x {[1 9] :a [2 9] :b}}", .w = "{}" },
+        .{ .p = "(delete (+> (*> [:x] all-keys [0]) it))", .i = "{:x {[1 9] :a [2 9] :b}}", .w = "" },
+        .{ .p = "(delete (+> (*> [:x] each [0]) [:x]))", .i = "{:x #{[1 9] [2 9]} :y 1}", .w = "{:y 1}" },
+        .{ .p = "(update (*> all-keys (conditionally #{1})) inc)", .i = "{1 :a +2 :b}" },
+    });
+}
+
+test "lenses: ratios, characters, infinities and tags compare as the reader does" {
+    try table(&.{
+        .{ .p = "(update (only string?) (put 1/2))", .i = "#{2/4 \"x\"}", .w = "#{2/4}" },
+        .{ .p = "(update (only string?) (put \\a))", .i = "#{\\u0061 \"x\"}", .w = "#{\\u0061}" },
+        .{ .p = "(update (only string?) (put ##Inf))", .i = "#{1e1000 \"x\"}", .w = "#{1e1000}" },
+        .{ .p = "(update (only string?) (put 1))", .i = "#{#a #b 0 #a#b 0 \"x\"}", .w = "#{#a #b 0 #a#b 0 1}" },
+        .{ .p = "(update (only string?) (put #a #b 0))", .i = "#{#a #b 0 \"x\"}", .w = "#{#a #b 0}" },
+        .{ .p = "(update (only string?) (put 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF))", .i = "#{340282366920938463463374607431768211455 \"x\"}", .w = "#{340282366920938463463374607431768211455}" },
+    });
+}
+
+test "lenses: a rename that changes only the key's metadata is written" {
+    try table(&.{
+        .{ .p = "(update all-keys (put ^:private foo))", .i = "{foo 1}", .w = "{^:private foo 1}" },
+        .{ .p = "(update all-keys (put foo))", .i = "{^:private foo 1}", .w = "{foo 1}" },
+        .{ .p = "(update all-keys (put ^:private db/foo))", .i = "#:db{foo 1}", .w = "#:db{^:private foo 1}" },
+        .{ .p = "(update all-keys (put foo))", .i = "{foo 1}", .w = "{foo 1}" },
+        .{ .p = "(view all-keys)", .i = "#:db{^:m a 1}", .w = "^:m db/a\n" },
+    });
+}
+
+test "lenses: integers by value, whatever their length and base" {
+    try table(&.{
+        .{ .p = "(view (only integer?))", .i = "[2/1]", .w = "2/1\n" },
+        .{ .p = "(view (only int?))", .i = "[9223372036854775808]", .w = "" },
+        .{ .p = "(view (only odd?))", .i = "[0x100000000000000000000000000000000000001]", .w = "0x100000000000000000000000000000000000001\n" },
+        .{ .p = "(view (only int?))", .i = "[1 9223372036854775807 -9223372036854775809 0x7FFFFFFFFFFFFFFF 0xFFFFFFFFFFFFFFFF 1N 2/1 3/2]", .w = "1\n9223372036854775807\n0x7FFFFFFFFFFFFFFF\n" },
+        .{ .p = "(view (only (every-pred integer? odd?)))", .i = "[3/1 4/2 3/2 7N]", .w = "3/1\n7N\n" },
+        .{ .p = "(view (only even?))", .i = "[0x100000000000000000000000000000000000002 3r11111111111111111111111111111111111111111111111111111111111111111111111111111111111]", .w = "0x100000000000000000000000000000000000002\n" },
+        .{ .p = "(view (only zero?))", .i = "[0x000000000000000000000000000000000000000 36rZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ -0xF00000000000000000000000000000000000000]", .w = "0x000000000000000000000000000000000000000\n" },
+    });
+}
+
+test "lenses: a bound collection is a copy of its own in every place" {
+    try table(&.{
+        .{ .p = "(assoc-in [[$n]] :v) (update (*> (conditionally :x) all-keys (conditionally vector?)) conj 2)", .i = "{:x 1} {}", .w = "{:x 1 [1 2] :v} {[1] :v}", .binds = &.{.{ "n", "1" }} },
+        .{ .p = "(assoc-in [:a] $v) (assoc-in [:b] $v) (update-in [:a] conj 2)", .i = "{:z 0}", .w = "{:z 0 :a [1 2] :b [1]}", .binds = &.{.{ "v", "[1]" }} },
+        .{ .p = "(assoc-in [:a] [$v]) (update (*> (conditionally :x) [:a]) conj 2)", .i = "{:x 1} {}", .w = "{:x 1 :a [[1] 2]} {:a [[1]]}", .binds = &.{.{ "v", "[1]" }} },
+    });
+}
+
+test "lenses: a selector in #:ns form matches by its full keys" {
+    try table(&.{
+        .{ .p = "(view (only #:db{:x 1}))", .i = "[{:x 1} {:db/x 1}]", .w = "{:db/x 1}\n" },
+        .{ .p = "(get-in [#:db{:x 1} :y])", .i = "[{:x 1 :y 2} #:db{:x 1 :_/y 3}]", .w = "3\n" },
+    });
+}
+
+test "lenses: first and last of an empty collection are nil" {
+    try table(&.{
+        .{ .p = "(update [:a] first) (view [:a])", .i = "{:a []}", .w = "nil\n" },
+        .{ .p = "(update [:a] first) (get-in [:a])", .i = "{:a []}", .w = "nil\n" },
+        .{ .p = "(update [:a] last) (update (*> [:a] (conditionally nil?)) (put 1))", .i = "{:a ()}", .w = "{:a 1}" },
+        .{ .p = "(update-in [:zz] first)", .i = "{:a 1}", .w = "{:a 1}" },
+    });
+}
+
 const Path = struct { text: []const u8, index: bool };
 
 /// Every path of f that a program can spell: map keys that are plain atoms and
