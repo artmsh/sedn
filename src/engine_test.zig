@@ -1107,6 +1107,32 @@ test "a collection with atoms the lexer runs together or splits is refused, and 
     });
 }
 
+test "atoms that touch and are read as clojure.edn reads them are edited" {
+    // It ends a symbol, keyword or number at a backslash, a quote mark, a bracket and a ^.
+    try table(&.{
+        .{ .p = "(conj 1)", .i = "[a\\b]", .w = "[a\\b 1]" },
+        .{ .p = "(dissoc-in [0])", .i = "[1\\b :c]", .w = "[\\b :c]" },
+        .{ .p = "(dissoc-in [1])", .i = "[:a\\tab c]", .w = "[:a c]" },
+        .{ .p = "(count)", .i = "[nil\\a ##Inf\\b a/b\\c 1.5\\d]", .w = "8" },
+        .{ .p = "(count)", .i = "[#t a\\b #t\\c d #_a\\b]", .w = "5" },
+        .{ .p = "(assoc-in [0] x)", .i = "[a^b c]", .w = "[x ^b c]" },
+        .{ .p = "(count)", .i = "[a#b :a#_b a'b a# {1 2}]", .w = "5" },
+    });
+}
+
+test "a number that runs on over a # and a character over a ^ are refused" {
+    try table(&.{
+        .{ .p = "(assoc-in [0] x)", .i = "[1#{2} 3]" },
+        .{ .p = "(count)", .i = "[1.5#b 2]" },
+        .{ .p = "(count)", .i = "[1N#_b 2]" },
+        .{ .p = "(count)", .i = "[\\a^b c]" },
+        .{ .p = "(count)", .i = "[\\newline^b c]" },
+        .{ .p = "(assoc-in [:b] 2)", .i = "{:a [1#{2}] :b 1}", .w = "{:a [1#{2}] :b 2}", .unread = true },
+    });
+    try fails("(count)", "[0 1#{2} 3]", "takes 1# apart");
+    try fails("(count)", "[0 \\a^b 3]", "takes \\a^b apart");
+}
+
 test "a refusal of atoms that touch names them" {
     try fails("(dissoc-in [1])", "[1 :http://x.y/z 2]", ":http://x.y/z");
     try fails("(conj 1)", "[\\a;why\n]", "\\a;why");
