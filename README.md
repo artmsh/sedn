@@ -164,6 +164,12 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
   more: an odd map the path does not pass through goes out as it came in. `--check` is the full
   parse.
 - Arithmetic is on decimal integers that fit 64 bits, and floats.
+- What is valid EDN is decided by clz-reader, which differs from Clojure in places. It rejects
+  symbols, keywords, tags and character literals outside ASCII (`:café`; strings and comments may
+  hold any character), so an edit refuses a file that holds one, and the hook lets only its
+  comments and whitespace change. It splits a symbol at an inner colon, so `--check` finds an odd
+  map in `{test:jvm 1}`. It misses some duplicates: `1` beside `1N`, `[1]` beside `(1)`, and two
+  maps or sets with the same members in another order.
 
 ## Development
 
