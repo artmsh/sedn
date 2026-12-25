@@ -50,10 +50,8 @@ pub fn build(b: *std.Build) void {
     property_mod.addImport("sedn", sedn);
     const property = b.addTest(.{ .name = "property", .root_module = property_mod });
     const property_run = b.addRunArtifact(property);
-    // Named here, or a result cached for another seed would stand for this one.
-    for ([_][]const u8{ "SEDN_PROP_SEED", "SEDN_PROP_ITERATIONS", "SEDN_PROP_STATS" }) |name| {
-        if (b.graph.environ_map.get(name)) |value| property_run.setEnvironmentVariable(name, value);
-    }
+    // Never cached: a result for one SEDN_PROP_SEED would stand for every other.
+    property_run.has_side_effects = true;
     test_step.dependOn(&property_run.step);
     const property_step = b.step("property", "Run the property tests alone (part of test, so not in the gate)");
     property_step.dependOn(&property_run.step);

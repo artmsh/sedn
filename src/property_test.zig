@@ -33,10 +33,6 @@ fn lineStart(text: []const u8, i: usize) []const u8 {
     return text[if (mem.findScalarLast(u8, text[0..i], '\n')) |k| k + 1 else 0..i];
 }
 
-fn withLf(g: *Gen, text: []const u8) ![]const u8 {
-    return mem.replaceOwned(u8, g.a, text, "\r\n", "\n");
-}
-
 fn joined(g: *Gen, names: []const []const u8) ![]const u8 {
     return mem.join(g.a, "\n", names);
 }
@@ -194,8 +190,7 @@ test "property: a delete of many entries is one delete after another from the la
             if (singly.items.len == 0) return error.Discard;
             const program = try g.fmt("(delete (*> [{s}] (+> {s})))", .{ p.path, lens.items });
             try g.note("program", program);
-            // Which line end a closer gets in a document that mixes them can differ.
-            try g.eq("not what one after another leaves", try withLf(g, try g.done(singly.items, d.src)), try withLf(g, try g.done(program, d.src)));
+            try g.eq("not what one after another leaves", try g.done(singly.items, d.src), try g.done(program, d.src));
         }
     }.law, 100);
 }
@@ -486,21 +481,28 @@ test "property: sort keeps the elements, puts them in the order documented and i
         fn less(_: void, x: []const u8, y: []const u8) bool {
             return mem.lessThan(u8, x, y);
         }
-        fn decimal(x: []const u8) ?i64 {
+        /// The value of a decimal integer of 64 bits or a finite float.
+        fn number(x: []const u8) ?f128 {
             const digits = mem.trimStart(u8, x, "+-");
-            if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
-            return std.fmt.parseInt(i64, x, 10) catch null;
+            if (digits.len == 0 or !std.ascii.isDigit(digits[0])) return null;
+            if (mem.findAny(u8, digits, ".eE") == null) {
+                if (digits.len > 1 and digits[0] == '0') return null;
+                return @floatFromInt(std.fmt.parseInt(i64, x, 10) catch return null);
+            }
+            for (digits) |ch| if (!std.ascii.isDigit(ch) and mem.findScalar(u8, ".eE+-", ch) == null) return null;
+            const f = std.fmt.parseFloat(f64, x) catch return null;
+            return if (std.math.isFinite(f)) f else null;
         }
         /// Whether x must not stand before y.
         fn after(x: []const u8, y: []const u8) bool {
-            const n = decimal(x) orelse {
-                if (decimal(y) != null) return true;
+            const n = number(x) orelse {
+                if (number(y) != null) return true;
                 // A string sorts by its characters: not told here when it has escapes.
                 if (x[0] == '"' and mem.findScalar(u8, x, '\\') != null) return false;
                 if (y[0] == '"' and mem.findScalar(u8, y, '\\') != null) return false;
                 return mem.order(u8, bare(x), bare(y)) == .gt;
             };
-            return if (decimal(y)) |m| n > m else false;
+            return if (number(y)) |m| n > m else false;
         }
         fn bare(x: []const u8) []const u8 {
             return if (x[0] == '"') x[0 .. x.len - 1] else x;
@@ -685,7 +687,7 @@ test "property: the hook finds old_string where a search of the text read its wa
             try g.note("old", old);
             const t = try units(text, quotes, g.a);
             const o = try units(old, quotes, g.a);
-            const m: hook.Matches = .of(text, old, quotes);
+            const m: hook.Matches = try .of(g.a, text, old, quotes);
             var i: usize = 0;
             var got: usize = 0;
             while (mem.findPos(u8, t.text, i, o.text)) |k| : (i = k + o.text.len) {
@@ -707,8 +709,6 @@ test "property: the text an Edit leaves keeps all that old_string did not match"
             const old = if (g.once(4)) try prose(g, 4, true) else text[from..@min(text.len, from + 1 + g.below(6))];
             const new = try prose(g, 5, false);
             if (old.len == 0 or !std.unicode.utf8ValidateSlice(old)) return error.Discard;
-            // Not so in sedn yet: the line end after such a text makes it a CRLF.
-            if (new.len == 0 and old[old.len - 1] == '\r') return error.Discard;
             const all = g.once(2);
             try g.note("text", text);
             try g.note("old", old);
@@ -823,7 +823,10 @@ test "property: no text, program or tool call makes sedn crash or hang" {
             const read = if (sedn.doc.Doc.init(g.a, src)) |_| true else |_| false;
             if (e.runText("(identity)", src)) |out| {
                 try g.eq("a byte changed", src, out);
-            } else |err| if (read and sedn.doc.describe(g.a, src, false) == null) return g.no("{t} on a text that parses", .{err});
+            } else |err| if (read and sedn.doc.describe(g.a, src, false) == null) {
+                // The guide's Limits: touching atoms that the lexer divides wrongly, as in a:b.
+                if (mem.find(u8, e.msg, " apart wrongly, so sedn cannot work in what holds it") == null) return g.no("{t} on a text that parses: {s}", .{ err, e.msg });
+            }
             const good = sedn.doc.describe(g.a, src, true) == null;
             if (e.runText(program, src)) |out| {
                 // Clojure's syntax in the program can go into the document: not EDN then.
