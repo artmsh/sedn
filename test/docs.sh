@@ -69,7 +69,9 @@ sed -n '/^  nil? some?/,/^$/p' help | names >preds
 set -f  # * is a function, not a file name
 { sed -n '/^LENS is one of/,/^each takes/p' help | sed '1d;$d'; echo '(complement P) (every-pred P) (some-fn P)'; } | grep -oE '^  [a-z][a-z -]*|\([^ )]+' | tr -d '(' | names >lenses
 sed -n 's/^  (\([a-z-]*\) .*/\1/p' help | sort -u >ops
-eq "GUIDE lists the functions of --help" "$(cat fns)" "$(sed -n 's/^Functions: `\(.*\)`.*/\1/p' "$root/docs/GUIDE.md" | names)"
+# In GUIDE.md the functions are a line of names, or a table with `NAME ARG...` in its first column.
+guide_fns() { awk -F'|' '/^## Lenses/ { exit } /^Functions: `/ { print } /^\| `[^(]/ { print $2 }' "$root/docs/GUIDE.md" | grep -o '`[^`]*`' | tr -d '`' | awk '/^Functions/ || NF > 6 { print; next } { print $1 }' | grep -vE '^--?[a-z]|^--$' | names; }
+eq "GUIDE lists the functions of --help" "$(cat fns)" "$(guide_fns)"
 eq "GUIDE lists the predicates of --help" "$(cat preds)" "$(awk '/^A predicate P is/ { on = 1 } on && /^$/ { exit } on' "$root/docs/GUIDE.md" | tr '\n' ' ' | grep -o '`nil? [^`]*`' | tr -d '`' | names)"
 for f in $(cat fns); do eq "function $f of --help is one" yes "$(known "(update-in [:a] $f)")"; done
 for p in $(cat preds); do eq "predicate $p of --help is one" yes "$(known "(view (only $p))")"; done

@@ -6,7 +6,7 @@
 cd "$dir" || exit 2
 
 # run ARG...: sedn with ARG... and nothing on stdin; sets $out, $err and $rc
-run() { out=$("$sedn" "$@" 2>"$dir/.err" </dev/null); rc=$?; err=$(cat "$dir/.err"); rm -f "$dir/.err"; }
+run() { out=$("$sedn" "$@" 2>"$dir/.err" </dev/null); rc=$?; err=$(<"$dir/.err"); }
 # says NAME TEXT: the message holds TEXT
 says() { case "$err" in *"$2"*) ok "$1" ;; *) bad "$1" "want: $2" "got:  ${err:0:300}" ;; esac; }
 mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
