@@ -70,8 +70,10 @@
          (mapv put vs))
        (catch Exception _ nil)))
 
-(defn- predict [forms ops]
-  (if ops (model/run forms ops) {:status :error :why "the program does not parse"}))
+(defn- predict [forms ops text]
+  (cond (nil? ops) {:status :error :why "the program does not parse"}
+        (e/two-spellings? text) {:status :unsaid :why "an integer in two spellings"}
+        :else (model/run forms ops)))
 
 (defn- short [x] (let [s (if (string? x) x (pr-str x))] (if (< 400 (count s)) (str (subs s 0 400) "...") s)))
 
@@ -118,8 +120,8 @@
   "What one op did to text cur, value and layout. [failures next-text]"
   [cur op bind r]
   (let [doc (e/parse cur) forms (mapv #(e/value cur % :sim/src) (e/forms doc))
-        m (predict forms (read-ops op bind :sim/prog))
-        fs (judge-run m r (str cur " " op " " (second bind)))
+        m (predict forms (read-ops op bind :sim/prog) (str/join "\n" [cur op (second bind)]))
+        fs (judge-run m r (str/join "\n" [cur op (second bind)]))
         ok? (and (empty? fs) (= :ok (:status m)) (= 0 (:exit r)))]
     (when model/*seen*
       (swap! model/*seen* update
@@ -148,13 +150,13 @@
 (defn- judge*
   [{:keys [doc ops bind sep]}]
   (when (strict doc)
-   (binding [model/*spelled* (e/spelled (str/join " " (concat [doc] ops [(second bind)])))]
+   (binding [model/*spelled* (e/spelled (str/join "\n" (concat [doc] ops [(second bind)])))]
     (let [out (atom []) add (fn [at fs] (doseq [[c w g] fs] (swap! out conj {:class c :want w :got g :at at})))
           prog (program-text ops sep) bargs (bind-args bind)
           whole (apply sedn doc (concat bargs [prog]))
-          m (predict (e/values doc) (read-ops prog bind nil))
+          m (predict (e/values doc) (read-ops prog bind nil) (str/join "\n" [doc prog (second bind)]))
           file (io/file *dir* "f.edn") pfile (io/file *dir* "prog")]
-      (add :program (judge-run m whole (str doc " " prog " " (second bind))))
+      (add :program (judge-run m whole (str/join "\n" [doc prog (second bind)])))
       (when (and (selects? (last ops)) (= 0 (:exit whole)) (= :ok (:status m)) (empty? @out))
         (let [r (apply sedn doc (concat bargs ["-r" prog]))
               text (loop [vs (:forms m) ns (e/forms (e/parse (:out whole))) s ""]
@@ -178,7 +180,8 @@
         (cond
           (nil? op)
           (when (and (= 0 (:exit whole)) (not= cur (:out whole))
-                     (not (and (str/blank? cur) (str/blank? (:out whole))))
+                     ;; without a form, a line end more or less is not said
+                     (not (and (= (str/trimr cur) (str/trimr (:out whole))) (empty? (e/forms (e/parse cur)))))
                      ;; a selection is printed, so the next op in a run of its own meets other text
                      (not-any? selects? (butlast ops)))
             (add :steps [[:steps-differ cur (:out whole)]]))
@@ -194,7 +197,7 @@
             (cond
               (= 0 (:exit r)) (recur (:out r) more (inc i))
               (and (= 2 (:exit r)) (= 0 (:exit whole)) (not-any? selects? ops) (not= :unsaid (:status m1))
-                   (not (e/reader-limit (str doc " " prog))))
+                   (not (e/reader-limit (str doc "\n" prog))))
               (add :steps [[:steps-differ (str "exit 2 at op " i) (:out whole)]])))))
       @out))))
 
@@ -215,11 +218,13 @@
     (fn [f text] (and (= [:check-accepts "Duplicate key"] (:class f)) (re-find #"#[a-z]" text)))]
    [:SIM-37 "the blank before a trailing comma goes when an entry is added after it"
     (fn [f text] (and (= :added-separator (:class f)) (re-find #"[ \t],\s*(\r?\n)?\s*[)\]}]" text)))]
-   [:SIM-38 "the hook denies a change of whitespace alone before a ^"
-    (fn [f text] (and (= :hook-decision (:class f)) (= :none (:want f)) (re-find #"[^\s,()\[\]{}\";\\^]\^" text)))]])
+   [:SIM-38 "the hook denies a change of whitespace alone beside a #_ or a ^"
+    (fn [f text] (and (= :hook-decision (:class f)) (= :none (:want f)) (re-find #"#_|\^" text)))]
+   [:SIM-39 "--check passes a key twice in a #:ns map, once with and once without the namespace"
+    (fn [f text] (and (= [:check-accepts "Duplicate key"] (:class f)) (str/includes? text "#:")))]])
 
 (defn attribute "The open gap that shows in failure f of case c, or nil." [c f]
-  (let [text (str/join " " (concat [(:doc c)] (:ops c) [(second (:bind c))]))]
+  (let [text (str/join "\n" (concat [(:doc c)] (:ops c) [(second (:bind c))]))]
     (some (fn [[id _ look]] (when (look f text) id)) open-gaps)))
 
 ;; --- shrinking
@@ -283,7 +288,7 @@
     (binding [gen/*r* r gen/*note* (atom 0) gen/*spell* (atom {}) gen/*rare* (< (.nextDouble r) 0.04)]
       (let [doc (gen/document)
             next-doc (fn [s o]
-                       (let [m (binding [model/*seen* nil model/*spelled* (e/spelled (str s " " o))] (predict (e/values s) (read-ops o nil nil)))]
+                       (let [m (binding [model/*seen* nil model/*spelled* (e/spelled (str s "\n" o))] (predict (e/values s) (read-ops o nil nil) ""))]
                          (when (= :ok (:status m)) (str/join "\n" (map pr-str (:forms m))))))
             ops (gen/program doc (gen/op-count) next-doc)
             [o n t] (when (= 1 (count ops)) (gen/bound (first ops)))
@@ -348,6 +353,7 @@
       (re-find #"\r(?!\n)" s) :a-lone-carriage-return
       (and (= :check-accepts verdict) (re-find #"^(Metadata|No dispatch macro for: |Invalid token|Reader tag must|Namespaced map must|Unknown symbolic)" why))
       :metadata-tags-and-prefixes-that-clojure-refuses
+      (and (= :check-accepts verdict) (str/starts-with? why "Invalid number") (re-find #"#:\d" s)) :metadata-tags-and-prefixes-that-clojure-refuses
       (and (#{:check-refuses :edit-refuses} verdict) (re-find #"\d#" s)) :a-hash-inside-a-number)))
 
 (defn judge-twins

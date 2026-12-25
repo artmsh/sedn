@@ -476,6 +476,16 @@
 (defn- path! [p] (if (vector? p) p (fail! "a path is a vector")))
 (defn- need [n args] (when-not (= n (count args)) (fail! "wrong number of arguments")))
 
+(def ^:private functions '#{identity put inc dec + - * not str count sort keys vals first last conj into merge assoc dissoc})
+
+(defn- check-call!
+  "What is wrong with a call whatever it is applied to: sedn says so also where nothing is."
+  [f args]
+  (cond (not (functions f)) (fail! "no function " f)
+        ('#{inc dec not count sort keys vals first last identity} f) (when (seq args) (fail! f " takes no arguments"))
+        ('#{+ - *} f) (when (empty? args) (fail! f " takes a number"))
+        (= 'assoc f) (when (or (empty? args) (odd? (count args))) (fail! "assoc takes key value pairs"))))
+
 (defn step
   "One op on the state {:forms [value...] :selected? bool}."
   [{:keys [forms] :as state} op]
@@ -499,6 +509,7 @@
                   (path! p)
                   (when-not (symbol? f) (fail! "a function is missing"))
                   (when (= 'put f) (fail! "put is for lenses"))
+                  (check-call! f more)
                   (build #(write % p (fn [x] (let [r (call f x more)]
                                                (if (and (nil? x) (nil? r)) ::none r))))))
       dissoc-in (do (need 1 args)
@@ -516,13 +527,16 @@
                                           (if (= 1 (count fs)) fs (fail! "expected exactly one focus")))))))
       update (let [l (lens (first args)) [f more] (lens-fn (rest args))]
                (when (and (= 'put f) (not= 1 (count more))) (fail! "put takes one value"))
+               (check-call! f more)
                (each-form (fn [v] [((:upd l) #(call f % more) v)])))
       delete (do (need 1 args)
                  (let [l (lens (first args))]
                    (assoc (each-form (fn [v] (let [r (remove-at v (map first ((:locs l) v)))]
                                                (if (= ::gone r) [] [r]))))
                           :deleted? (boolean (or (:deleted? state) (seq forms))))))
-      (build #(call o % args)))))
+      (do (when (= 'put o) (fail! "put is for lenses"))
+          (check-call! o args)
+          (build #(call o % args))))))
 
 (defn run
   "The outcome of the ops on forms: {:status :ok :forms [...] :selected? bool}, {:status :none}

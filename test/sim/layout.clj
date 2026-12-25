@@ -20,7 +20,7 @@
   [node]
   (let [fs (e/forms node)]
     (if (= :map (:t node))
-      (mapv (fn [[k v]] {:s (:s k) :e (:e v) :forms [k v]}) (partition 2 fs))
+      (mapv (fn [[k v]] {:s (:s k) :e (:e v) :forms [k v] :ns (:ns node)}) (partition 2 fs))
       (mapv (fn [f] {:s (:s f) :e (:e f) :forms [f]}) fs))))
 
 (defn- end-of [node] (if (= :doc (:t node)) (:e node) (dec (:e node))))
@@ -101,7 +101,7 @@
   (let [n (first (:forms unit)) v (first part)]
     (if-let [s (mark :sim/src v)]
       (identical? s (bare n))
-      (= (canon (e/value *a* n)) (canon v)))))
+      (= (canon (cond->> (e/value *a* n) (:ns unit) (e/in-ns (:ns unit)))) (canon v)))))
 
 (defn- alignments
   "Candidate lists that give, for each unit of the result, the unit of a it was, or nil."
@@ -205,6 +205,8 @@
              [[:literal-changed (str (e/text *prog* prog) " -> " (e/text *b* bb))]])
       (and a (= :atom (:t a)) (not (coll? v)) (= (canon v) (canon (e/value *a* a)))
            (not= (e/text *a* a) (e/text *b* b))
+           ;; :b for :db/b in a #:db map is a new key, :_/b
+           (not= (e/text *b* b) (str/replace (e/text *a* a) #"^:?" "$0_/"))
            (not (computes? *prog*)))
       [[:respelled (str (e/text *a* a) " -> " (e/text *b* b))]])))
 

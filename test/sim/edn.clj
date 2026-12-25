@@ -102,7 +102,7 @@
       (swap! *twice* into (filter next (vals (group-by identity ks))))
       (bad! (:s node) "duplicate key"))))
 
-(defn- in-ns [n k]
+(defn in-ns "Key k as a map #:n{} reads it." [n k]
   (if (or (keyword? k) (symbol? k))
     (let [make (if (keyword? k) keyword symbol)]
       (case (namespace k) nil (make n (name k)) "_" (make (name k)) k))
@@ -241,3 +241,10 @@
                  :let [v (try (atom-value t) (catch Exception _ nil))]
                  :when (and (number? v) (not (double? v)) (or (not (instance? Long v)) (not= t (str v))))]
              [v t])))
+
+(defn two-spellings?
+  "Whether s writes one integer in two ways (10 and +10), which its value does not tell."
+  [s]
+  (let [ts (distinct (keep (fn [{:keys [k t]}] (when (and (= :atom k) (re-matches #"[+-]?\d.*" t)) t)) (lexemes s)))
+        vs (filter integer? (keep #(try (atom-value %) (catch Exception _ nil)) ts))]
+    (not= (count vs) (count (distinct vs)))))
