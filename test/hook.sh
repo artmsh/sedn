@@ -65,6 +65,12 @@ call "old_string on a missing file is the tool's to refuse" allow - Edit '{"old_
 call 'replace_all "true" counts as true' deny ';; :a\n{:a 1}\n' Edit '{"old_string":":a","new_string":":b","replace_all":"true"}'
 call 'replace_all false is the first match' allow ';; :a\n{:b 1}\n' Edit '{"old_string":":a","new_string":":c","replace_all":false}'
 
+call 'replace_all false, the first match is a token' deny '{:a 1} ; :a\n' Edit '{"old_string":":a","new_string":":c","replace_all":false}'
+call 'without replace_all the first match' allow ';; :a\n{:b 1}\n' Edit '{"old_string":":a","new_string":":c"}'
+call "MultiEdit, a later edit works on the result of the first" deny ';; x\n{:a 1}\n' MultiEdit '{"edits":[{"old_string":"x","new_string":"y"},{"old_string":"y\n{:a","new_string":"y\n{:b"}]}'
+call "MultiEdit, the edits cancel out" allow '{:a 1}\n' MultiEdit '{"edits":[{"old_string":":a","new_string":":b"},{"old_string":":b","new_string":":a"}]}'
+call "MultiEdit, broken in between and whole at the end" allow '{:a 1}\n' MultiEdit '{"edits":[{"old_string":"1}","new_string":"1"},{"old_string":"{:a 1","new_string":"{:a 1}"}]}'
+
 # --- the reason is a string of whole characters
 for text in '[1 2]' '{:a “x”}' '{:a —}' '[1 😀]' '[é]' '{:café 1}' '[1é]' '[1　2]'; do
   call "Write of $text" deny - Write "$(jq -cn --arg c "$text" '{content:$c}')"
@@ -101,7 +107,35 @@ call "a repair of a file with a quote" allow "{:a 'x}\n" Edit '{"old_string":"'"
 for text in '{:b 2 :a 1}' '{:a 1 :b 3}' '{:a 1 #_1 :b 2}' '^:m {:a 1 :b 2}' '{:a 1 :b #t 2}' '{:a 1 ;:b 2}\n}'; do
   call "a Write that changes tokens: $text" deny '{:a 1 :b 2}\n' Write "{\"content\":\"$text\"}"
 done
+call "a string's text" deny '{:a "x y"}\n' Edit '{"old_string":"x y","new_string":"x  y"}'
+call "a token split in two" deny '[ab]\n' Edit '{"old_string":"ab","new_string":"a b"}'
+call "two tokens joined" deny '[a b]\n' Edit '{"old_string":"a b","new_string":"ab"}'
+call "a Write that repairs" allow '{:a [1}\n' Write '{"content":"{:a [1]}\n"}'
+call "a Write that leaves a broken file broken" deny '{:a [1}\n' Write '{"content":"{:b [1}\n"}'
+call "a MultiEdit that breaks" deny '{:a [1]}\n' MultiEdit '{"edits":[{"old_string":"1]","new_string":"1"}]}'
 call "line ends, commas and blank lines" allow '{:a 1\r\n :b 2}\r\n' Write '{"content":"\n{:a 1,\n\n :b 2}"}'
+
+# --- which files
+mkdir "$dir/a b"; printf '{:a 1}' >"$dir/a b/é.edn"; ln -s "a b/é.edn" "$dir/link.edn"; cp "$dir/a b/é.edn" "$dir/X.EDN"; cp "$dir/X.EDN" "$dir/x.txt"; ln -s x.txt "$dir/text.edn"
+# named NAME deny|none PATH: the decision on breaking the file at PATH, from $dir
+named() { eq "hook: $1" "$2" "$(cd "$dir" && jq -cn --arg p "$3" '{tool_name: "Write", tool_input: {file_path: $p, content: "{"}}' | "$sedn" hook | jq -r '.hookSpecificOutput.permissionDecision' | grep . || echo none)"; }
+case $sedn in /*) ;; *) sedn=$PWD/$sedn ;; esac
+named "a name in capitals" deny "$dir/X.EDN"
+named "a path with spaces and non-ASCII" deny "$dir/a b/é.edn"
+named "a relative path" deny X.EDN
+named "a link to an .edn file" deny "$dir/link.edn"
+named "a name that ends in .edn, whatever it links to" deny "$dir/text.edn"
+named "a new file in a missing directory" deny "$dir/no/x.edn"
+named ".edn as the whole name" deny "$dir/.edn"
+named "another extension" none "$dir/x.txt"
+
+# --- JSON as it may come
+u='\u'
+call "escapes in the input" deny '{:a "é"}\n' Edit "{\"old_string\":\"${u}00e9\",\"new_string\":\"${u}00e8\"}"
+call "a surrogate pair in the input" deny '{:a "😀"}\n' Edit "{\"old_string\":\"${u}d83d${u}de00\",\"new_string\":\"x\"}"
+deep=$(printf '%10000s' ''); deep=${deep// /[}1${deep// /]}
+out=$(printf '{"x":%s,"tool_name":"Write","session_id":1,"tool_input":{"file_path":"%s","content":"{","y":[1]}}' "$deep" "$dir/X.EDN" | "$sedn" hook 2>&1); rc=$?
+eq "hook: 10,000 nested arrays beside the call" 0:deny "$rc:$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out" 2>&1)"
 
 # --- input that is no call: no decision, no crash
 f=$dir/t.edn; printf '{:a 1}' >"$f"

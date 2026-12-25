@@ -22,8 +22,20 @@ run a.edn -f prog; eq "FILE -f PROG works on FILE" '{:a 1 :p 1}' "$out"
 run -i a.edn -f prog; eq "-i FILE -f PROG" '0:{:a 1 :p 1}' "$rc:$(cat a.edn)"
 run "$put" a.edn -i; eq "PROG FILE -i" '0:{:a 1 :p 1 :n 1}' "$rc:$(cat a.edn)"
 run -ir '(assoc-in [:n] 2)' a.edn; eq "-ir" '0:{:a 1 :p 1 :n 2}' "$rc:$(cat a.edn)"
+run -ri '(assoc-in [:n] 3)' a.edn; eq "-ri" '0:{:a 1 :p 1 :n 3}' "$rc:$(cat a.edn)"
+run --in-place '(dissoc-in [:n])' a.edn; eq "--in-place" '0:{:a 1 :p 1}' "$rc:$(cat a.edn)"
+run --file prog a.edn; eq "--file" '0:{:a 1 :p 1}' "$rc:$out"
+printf '{:s "x"}' >s.edn; run --raw '(get-in [:s])' s.edn; eq "--raw" 0:x "$rc:$out"
 printf '{:x 1}' >-x.edn
 run '(get-in [:x])' -- -x.edn; eq "-- ends the options" 1 "$out"
+run '(get-in [:x])' -x.edn; eq "a name with - in front and no --: exit 2" 2: "$rc:$out"
+rm -- -x.edn
+for o in -h --help --version; do
+  run -i "$put" a.edn $o; eq "$o after a program and a file: exit 0, no message, the file stays" '0::{:a 1 :p 1}' "$rc:$err:$(cat a.edn)"
+  case $out in sedn*) ok "$o prints" ;; *) bad "$o prints" "got: $out" ;; esac
+done
+run -i "$put"; eq "-i without a file: exit 2" 2: "$rc:$out"
+[ -n "$err" ] && ok "-i without a file: a message" || bad "-i without a file: a message" "$err"
 for args in '--foo' '-f' '--arg' '--arg x' '--edn x' ''; do
   # shellcheck disable=SC2086 # each word is an argument
   run $args; eq "sedn $args: exit 2" "2:" "$rc:$out"
@@ -35,7 +47,7 @@ for v in '1 2' '1 #_2 3' '' '; c' '#_1' '1]' '[1'; do
   run --edn x "$v" '(assoc-in [0] $x)' v.edn; eq "--edn '$v' is not one form" "2:" "$rc:$out"
 done
 for v in ' 1 ' '1 ; c' $'; c\n1' '1 #_2' '1 #_ #_ 2 3 ; c'; do
-  run --edn x "$v" '(assoc-in [0] $x)' v.edn; eq "--edn '$v' is 1" "0:[1]" "$rc:$out"
+  run --edn x "$v" '(assoc-in [0] $x)' v.edn; eq "--edn $(printf %q "$v") is 1" "0:[1]" "$rc:$out"
 done
 run --arg x 1 --arg x 2 '(assoc-in [0] $x)' v.edn; eq "--arg twice: exit 2" "2:" "$rc:$out"
 says "--arg twice names it" 'x'
@@ -57,6 +69,19 @@ run "$put" quote.edn; eq "an edit does too" 'sedn: quote.edn:1:5: unexpected "b'
 long=$(printf 'é%.0s' {1..200}); printf '{"%s" 1 "%s" 2}' "$long" "$long" >long.edn
 run --check long.edn; eq "a long key is cut after 60 characters" 'long.edn:1:407: Duplicate key: "'"$(printf 'é%.0s' {1..59})"'...' "$err"
 printf '[é]' >e.edn; run --check e.edn; eq "a character is quoted whole" 'e.edn:1:2: unexpected é' "$err"
+
+# --- what goes to stdout
+printf '{:a 1}\n' >a.edn
+run '(update-in [:a] inc)' a.edn; eq "a result: nothing on stderr" '0::{:a 2}' "$rc:$err:$out"
+"$sedn" '(update-in [:a] inc)' <(cat a.edn) >fifo.out; eq "a pipe as FILE" 0:0 "$?:$(printf '{:a 2}\n' | cmp -s - fifo.out; echo $?)"
+for f in missing.edn locked.edn sub open.edn; do
+  run "$put" a.edn $f ok.edn; eq "$f among the files: exit 2, nothing printed" 2: "$rc:$out"; says "$f among the files: named" "sedn: $f"
+done
+"$sedn" '(get-in [:a])' a.edn >&- 2>err; eq "stdout closed: exit 2" '2:sedn: stdout: BADF' "$?:$(cat err)"
+{ printf '['; for i in {1..60000}; do printf '"%d"\n' "$i"; done; printf ']'; } >wide.edn
+{ "$sedn" '(identity)' wide.edn 2>err; echo $? >rc; } | head -c 1 >/dev/null
+eq "a pipe closed early: SIGPIPE, no message" 141: "$(cat rc):$(cat err)"
+rm -f wide.edn
 
 # --- several files
 abc() { local f; for f in a b c; do printf '{:a 1}' >$f.edn; done; }
@@ -95,9 +120,9 @@ ln -s nodir/new.edn d3; run -i "$put" d3; eq "-i, the target's directory is miss
 ln -s loop loop; run -i "$put" loop; eq "-i on a loop of links: exit 2" 2 $rc
 
 # --- modes
-for m in 600 640 444 755; do
-  rm -f m.edn; printf '{:a 1}' >m.edn; chmod $m m.edn; (umask 077; "$sedn" -i "$put" m.edn); eq "-i keeps mode $m" $m "$(mode m.edn)"
-done
+for m in 600 640 444 755; do for u in 077 000; do
+  rm -f m.edn; printf '{:a 1}' >m.edn; chmod $m m.edn; (umask $u; "$sedn" -i "$put" m.edn); eq "-i keeps mode $m under umask $u" $m "$(mode m.edn)"
+done; done
 for u in 077:600 022:644 002:664; do
   rm -f m.edn; (umask ${u%:*}; "$sedn" -i "$put" m.edn); eq "-i creates a file under umask ${u%:*}" ${u#*:} "$(mode m.edn)"
 done
@@ -105,24 +130,32 @@ done
 # --- the temporary file
 n=$(printf 'x%.0s' {1..251}).edn; printf '{:a 1}' >"$n"
 run -i "$put" "$n"; eq "-i on a name of 255 bytes" '0:{:a 1 :n 1}' "$rc:$(cat "$n")"
-rm -f "$n"; mkdir t; printf '{:a 1}' >t/a.edn
+rm -f "$n"
+for n in 'a b.edn' "it's.edn" '"q".edn' $'line\nend.edn' 'é日.edn' '$x.edn' '*.edn'; do
+  printf '{:a 1}' >"$n"; run -i "$put" "$n"; eq "-i on a file named $(printf %q "$n")" '0:{:a 1 :n 1}' "$rc:$(cat "$n")"; rm -f "$n"
+done
+mkdir t; printf '{:a 1}' >t/a.edn
 # shellcheck disable=SC2016 # for the inner shell, whose pid sedn takes over
 bash -c 'touch t/.sedn-$$-{0..3}.tmp t/a.edn.sedn-$$.tmp; exec "$0" -i "$1" t/a.edn' "$sedn" "$put"
 eq "-i with leftovers of the same pid" '0:{:a 1 :n 1}' "$?:$(cat t/a.edn)"
 rm -rf t; mkdir t; { printf '{:a 1 :l ['; for i in {1..60000}; do printf '"%d"\n' "$i"; done; printf ']}'; } >t/big.edn; cp t/big.edn big0.edn
 # shellcheck disable=SC2016 # for the inner shell
-bash -c 'ulimit -f 100; "$0" -i "$1" t/big.edn' "$sedn" "$put" 2>/dev/null
+bash -c 'ulimit -f 100; "$0" -i "$1" t/big.edn; exit 0' "$sedn" "$put" 2>/dev/null
 cmp -s t/big.edn big0.edn; eq "-i stopped in the middle of a write leaves the file" 0 $?
 run -i "$put" t/big.edn; eq "-i after that works" 0 $rc
 rm -rf t
 
 # --- only regular files
 mkfifo pipe.edn
-"$sedn" -i "$put" pipe.edn </dev/null 2>/dev/null & pid=$!
-(sleep 3; kill $pid) >/dev/null 2>&1 & guard=$!
-wait $pid 2>/dev/null; eq "-i on a FIFO: exit 2" 2 $?
-kill $guard 2>/dev/null; wait $guard 2>/dev/null
+# The alarm ends a run that waits for a writer.
+perl -e 'alarm 30; exec @ARGV' "$sedn" -i "$put" pipe.edn </dev/null 2>/dev/null; eq "-i on a FIFO: exit 2" 2 $?
 eq "-i leaves the FIFO" fifo "$([ -p pipe.edn ] && echo fifo)"
+ln -s /dev/null null.edn; run -i "$put" null.edn; eq "-i on a link to a device: exit 2, the link stays" 2:/dev/null "$rc:$(readlink null.edn)"
+perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Local => "sock.edn", Listen => 1) or die $!'
+for args in "-i (inc)" '(inc)' --check; do
+  # shellcheck disable=SC2086 # an option and a program
+  run $args sock.edn; eq "$args on a socket: exit 2, it stays" 2:socket "$rc:$([ -S sock.edn ] && echo socket)"; says "$args on a socket: named" "sock.edn: "
+done
 run -i "$put" /dev/null; eq "-i on a device: exit 2" 2 $rc
 says "-i on a device: message" 'not a regular file'
 
@@ -139,6 +172,9 @@ printf '{:a 1}' >ro2.edn; chmod 444 ro2.edn; ino=$(ls -i ro2.edn)
 for p in '(identity)' '(assoc-in [:a] 1)' '(dissoc-in [:z])' '(update-in [:a] inc) (update-in [:a] dec)' '(update [:z] inc)'; do
   run -i "$p" ro2.edn; eq "-i $p writes nothing" "0:$ino" "$rc:$(ls -i ro2.edn)"
 done
+mkdir rod; printf '{:a 1}' >rod/a.edn; touch -t 202001010000 rod/a.edn; chmod 444 rod/a.edn; chmod 555 rod
+was=$(ls -lind rod rod/a.edn); run -i '(assoc-in [:a] 1)' rod/a.edn; eq "-i without a change in a read-only directory" "0:$was" "$rc:$(ls -lind rod rod/a.edn)"
+chmod 755 rod
 run -i '(update [:z] inc)' none.edn; eq "-i creates nothing for a lens" '0:no' "$rc:$(there none.edn)"
 chmod 755 ro
 eq "no temporary file is left" '' "$(leftovers . real ro sub)"
