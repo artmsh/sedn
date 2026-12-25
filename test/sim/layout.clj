@@ -165,7 +165,7 @@
               (let [sep (:text (first between)) comma (re-find #"(?s)^.*," (:text final))
                     own (re-find #"[^,]*$" sep)
                     after-comma (when comma (str comma (if (= "" own) " " own)))]
-                (for [g new :when (not (#{sep after-comma} (:text g)))]
+                (for [g new :when (not (contains? (hash-set sep after-comma) (:text g)))]
                   [:added-separator (pr-str sep '-> (:text g))])))
             (when (and (clean? final) (not (str/includes? (:text final) ",")) (not= (:text final) (:text (peek gb))))
               [[:closer-moved (pr-str (:text final) '-> (:text (peek gb)))]]))))))))
@@ -182,7 +182,9 @@
              (mapcat (fn [i u p]
                        (let [fa (when i (:forms (nth ua i))) fb (:forms u)]
                          (concat
-                          (when (and (= 2 (count fa)) (not= (mid *a* fa) (mid *b* fb)))
+                          ;; an entry that a function gave back may get a blank between a key and a value that touched
+                          (when (and (= 2 (count fa)) (not= (mid *a* fa) (mid *b* fb))
+                                     (not= ["" " "] [(mid *a* fa) (mid *b* fb)]))
                             [[:gap-changed (pr-str (mid *a* fa) '-> (mid *b* fb))]])
                           (mapcat check-child p (or fa [nil nil]) fb))))
                      al ub ps))))
