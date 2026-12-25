@@ -3,6 +3,7 @@
 //! Reads and writes go straight to libc. A run on a small file is a few
 //! system calls: open, fstat, read, and one writev of the output's slices.
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
@@ -259,13 +260,14 @@ const Target = struct {
         const mode: ?c.mode_t = if (t.st) |st| st.mode & 0o7777 else null;
         const dir = std.fs.path.dirname(t.real) orelse ".";
         // The name is short, so that it fits where that of the file does.
-        const tmp, const fd = for (0..1000) |i| {
-            const tmp = std.fmt.allocPrintSentinel(A, "{s}/.sedn-{d}-{d}.tmp", .{ dir, c.getpid(), i }, 0) catch return "out of memory";
+        const tmp, const fd = while (true) {
+            const tmp = std.fmt.allocPrintSentinel(A, "{s}/.sedn-{d}-{d}.tmp", .{ dir, c.getpid(), temporaries }, 0) catch return "out of memory";
+            temporaries += 1;
             const fd = c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, @as(c_uint, mode orelse 0o666));
             if (fd >= 0) break .{ tmp, fd };
-            // Left by a run that was killed, or another target of this one.
+            // Left by a run that was killed.
             if (c.errno(fd) != .EXIST) return failure("cannot write in its directory");
-        } else return "no name for a temporary file";
+        };
         t.tmp = tmp;
         writeParts(fd, t.out.parts.items) catch {
             const msg = failure("write failed");
@@ -281,11 +283,28 @@ const Target = struct {
         return null;
     }
 
+    /// Puts the temporary file in place. A new file replaces none that was made
+    /// meanwhile, or by this run under another spelling of its name.
+    fn place(t: *Target) bool {
+        if (comptime builtin.os.tag.isDarwin()) if (t.st == null) {
+            if (renamex_np(t.tmp.?, t.real, RENAME_EXCL) == 0) return true;
+            // A file system without it.
+            if (c.errno(@as(c_int, -1)) != .OPNOTSUPP) return false;
+        };
+        return c.rename(t.tmp.?, t.real) == 0;
+    }
+
     fn drop(t: *Target) void {
         if (t.tmp) |tmp| _ = c.unlink(tmp);
         t.tmp = null;
     }
 };
+
+/// How many names for temporary files were tried.
+var temporaries: u32 = 0;
+
+extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
+const RENAME_EXCL: c_uint = 4;
 
 fn failure(what: []const u8) []const u8 {
     return std.fmt.allocPrint(A, "{s}: {s}", .{ what, sysError() }) catch what;
@@ -332,7 +351,7 @@ fn editFiles(eng: *Engine, prog: engine_mod.Program, files: []const ?[:0]const u
         die("{s}: {s}", .{ t.path, msg });
     };
     for (changed.items, 0..) |t, i| {
-        if (c.rename(t.tmp.?, t.real) == 0) continue;
+        if (t.place()) continue;
         const msg = failure("cannot replace");
         for (changed.items[i..]) |u| u.drop();
         if (i == 0) die("{s}: {s}", .{ t.path, msg });

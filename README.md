@@ -33,8 +33,9 @@ index 7aaeba2..59efdcb 100644
 
 > [!WARNING]
 > **Beta.** Ops, flags and output can change before a first tagged release. sedn is used daily on
-> the author's Mac as the guard for Claude Code edits to EDN files, with 43 unit tests, 2 property
-> tests and 59 end-to-end checks, and no CI. It becomes stable once a release is tagged with CI.
+> the author's Mac as the guard for Claude Code edits to EDN files, with unit, property and
+> end-to-end tests that a [merge gate](#merge-gate) runs, and no CI. It becomes stable once a release
+> is tagged with CI.
 
 ## Rationale
 

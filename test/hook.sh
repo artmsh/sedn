@@ -162,6 +162,8 @@ named "a new file in a missing directory" deny "$dir/no/x.edn"
 named ".edn as the whole name" deny "$dir/.edn"
 for end in ' ' $'\t' $'\n' $'\r\n ' $'\xc2\xa0'; do named "$(printf 'a path that ends in %q' "$end")" deny "$dir/X.EDN$end"; done
 named "a path that begins with a blank" deny " $dir/X.EDN"
+named "a path that ends in /." deny "$dir/X.EDN/."
+named "a path with .. after a file" deny "$dir/x.txt/../X.EDN"
 out=$(echo '{"tool_name":"Write","tool_input":{"file_path":"~/X.EDN","content":"{:a 2}"}}' | HOME=$dir "$sedn" hook | jq -r .hookSpecificOutput.permissionDecision)
 eq "hook: a path from ~ is the file in the home directory" deny "$out"
 named "another extension" none "$dir/x.txt"

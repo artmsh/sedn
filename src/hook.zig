@@ -63,6 +63,9 @@ pub const Edit = struct {
 ///     new_string are written curly;
 ///   - when new_string is empty and old_string stands before a line end
 ///     somewhere, that line end is part of what is replaced;
+///   - in a file with a CRLF, when only blanks stand between the new text and the
+///     line end after it, or the end of the file, the CRs among them go, unless
+///     whole lines were replaced by whole lines;
 ///   - an empty old_string writes a file that is missing, empty or blank.
 pub const Simulation = struct {
     a: Allocator,
@@ -76,29 +79,49 @@ pub const Simulation = struct {
     pub fn apply(s: *Simulation, text: ?[]const u8, e: Edit) Allocator.Error!?[]const u8 {
         if (e.old.len == 0) return if (text == null or isBlank(text.?)) e.new else null;
         const t = text orelse return null;
+        // The tool finds no CRLF of old_string in a file; read as LF it would.
+        const at, var old = try s.find(t, e.old) orelse try s.find(t, try lf(s.a, e.old)) orelse return null;
         var new = e.new;
-        var old = e.old;
-        if (Matches.of(t, old, false).next(0) == null) {
-            const at = Matches.of(t, old, true).next(0) orelse return null;
-            old = t[at.from..at.to];
+        if (at.curly) {
+            old = try lf(s.a, t[at.span.from..at.span.to]);
             s.curled = true;
             if (s.curl) new = try curlQuotes(s.a, old, new);
         }
         if (new.len == 0 and old[old.len - 1] != '\n') {
             const line = try mem.concat(s.a, u8, &.{ old, "\n" });
-            if (Matches.of(t, line, false).next(0) != null) old = line;
+            if ((try Matches.exact(s.a, t, line, false)).next(0) != null) old = line;
         }
+        const crlf = mem.find(u8, t, "\r\n") != null;
         var out: std.ArrayList(u8) = .empty;
         var i: usize = 0;
-        const matches: Matches = .of(t, old, false);
-        while (matches.next(i)) |at| {
-            try out.appendSlice(s.a, t[i..at.from]);
+        const matches: Matches = try .exact(s.a, t, old, false);
+        var match = matches.next(0);
+        while (match) |m| {
+            try out.appendSlice(s.a, t[i..m.from]);
             try out.appendSlice(s.a, new);
-            i = at.to;
-            if (!e.all) break;
+            i = m.to;
+            match = if (e.all) matches.next(i) else null;
+            const kept = t[i..if (match) |n| n.from else t.len];
+            const whole = old[old.len - 1] == '\n' and (out.items.len == 0 or out.items[out.items.len - 1] == '\n');
+            const end = blanks(kept);
+            const ends = if (end < kept.len) kept[end] == '\n' else match == null;
+            if (!crlf or whole or !ends) continue;
+            for (kept[0..end]) |ch| if (ch != '\r') try out.append(s.a, ch);
+            i += end;
         }
         try out.appendSlice(s.a, t[i..]);
         return out.items;
+    }
+
+    const Found = struct { span: Span, curly: bool };
+
+    /// The first place of old in t, and old.
+    fn find(s: *Simulation, t: []const u8, old: []const u8) Allocator.Error!?struct { Found, []const u8 } {
+        for ([_]bool{ false, true }) |quotes| {
+            const m: Matches = try .exact(s.a, t, old, quotes);
+            if (m.next(0)) |span| return .{ .{ .span = span, .curly = quotes }, old };
+        }
+        return null;
     }
 
     fn applyAll(s: *Simulation, before: ?[]const u8, edits: []const Edit) Allocator.Error!?[]const u8 {
@@ -111,40 +134,81 @@ pub const Simulation = struct {
 const Span = struct { from: usize, to: usize };
 
 /// The places where old stands in text. CRLF is LF there, and with quotes a curly
-/// quote is a straight one.
+/// quote is a straight one. Knuth-Morris-Pratt, so that a file that nearly
+/// matches everywhere is searched within the time limit of a hook too.
 pub const Matches = struct {
     text: []const u8,
+    /// As unit gives it.
     old: []const u8,
+    /// fall[i]: how many bytes old starts with that old[0..i + 1] ends with, itself left out.
+    fall: []const u32,
     quotes: bool,
-    /// Neither rule applies: a plain search does.
-    plain: bool,
 
-    pub fn of(text: []const u8, old: []const u8, quotes: bool) Matches {
-        const cr = mem.findScalar(u8, text, '\r') != null or mem.findScalar(u8, old, '\r') != null;
-        return .{ .text = text, .old = old, .quotes = quotes, .plain = !quotes and !cr };
+    /// With a CRLF of old read as LF.
+    pub fn of(a: Allocator, text: []const u8, old: []const u8, quotes: bool) Allocator.Error!Matches {
+        return exact(a, text, try lf(a, old), quotes);
     }
 
-    /// The first one at or after from. O(text * old) at worst.
-    pub fn next(m: Matches, from: usize) ?Span {
-        if (m.plain) {
-            const at = mem.findPos(u8, m.text, from, m.old) orelse return null;
-            return .{ .from = at, .to = at + m.old.len };
+    fn exact(a: Allocator, text: []const u8, old: []const u8, quotes: bool) Allocator.Error!Matches {
+        const want = if (quotes) try straight(a, old) else old;
+        const fall = try a.alloc(u32, want.len);
+        if (want.len > 0) fall[0] = 0;
+        var n: u32 = 0;
+        for (1..want.len) |i| {
+            while (n > 0 and want[n] != want[i]) n = fall[n - 1];
+            if (want[n] == want[i]) n += 1;
+            fall[i] = n;
         }
-        for (from..m.text.len) |at| {
-            var i = at;
-            var j: usize = 0;
-            while (j < m.old.len and i < m.text.len) {
-                const x = unit(m.text, i, m.quotes);
-                const y = unit(m.old, j, m.quotes);
-                if (x.c != y.c) break;
-                i += x.len;
-                j += y.len;
+        return .{ .text = text, .old = want, .fall = fall, .quotes = quotes };
+    }
+
+    /// The first one at or after from. O(text), whatever old is.
+    pub fn next(m: Matches, from: usize) ?Span {
+        const skips = !m.quotes or (m.old[0] != '\'' and m.old[0] != '"');
+        var i = from;
+        var n: usize = 0;
+        while (i < m.text.len) {
+            if (n == 0 and skips) {
+                i = mem.findScalarPos(u8, m.text, i, m.old[0]) orelse return null;
+                if (m.old[0] == '\n' and i > from and m.text[i - 1] == '\r') i -= 1;
             }
-            if (j == m.old.len) return .{ .from = at, .to = i };
+            const x = unit(m.text, i, m.quotes);
+            while (n > 0 and m.old[n] != x.c) n = m.fall[n - 1];
+            if (m.old[n] == x.c) n += 1;
+            i += x.len;
+            if (n == m.old.len) return .{ .from = m.start(i), .to = i };
         }
         return null;
     }
+
+    /// Where the match that ends at to begins.
+    fn start(m: Matches, to: usize) usize {
+        var i = to;
+        for (0..m.old.len) |_| {
+            const back: usize = if (mem.endsWith(u8, m.text[0..i], "\r\n")) 2 else 3;
+            i -= if (i >= back and unit(m.text, i - back, m.quotes).len == back) back else 1;
+        }
+        return i;
+    }
 };
+
+/// text with each CRLF as LF.
+fn lf(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (mem.find(u8, text, "\r\n") == null) return text;
+    return mem.replaceOwned(u8, a, text, "\r\n", "\n");
+}
+
+/// text with straight quotes for curly ones.
+fn straight(a: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const x = unit(text, i, true);
+        try out.appendSlice(a, if (x.len == 3) &.{x.c} else text[i..][0..x.len]);
+        i += x.len;
+    }
+    return out.items;
+}
 
 /// The byte at i as Matches compares it, and how many bytes it stands for.
 fn unit(text: []const u8, i: usize, quotes: bool) struct { c: u8, len: u8 } {
@@ -177,15 +241,45 @@ fn curlQuotes(a: Allocator, old: []const u8, new: []const u8) Allocator.Error![]
     return out.items;
 }
 
+/// How many bytes of white space, as JavaScript has it, text starts with. A line
+/// feed ends them.
+fn blanks(text: []const u8) usize {
+    var i: usize = 0;
+    while (i < text.len) {
+        const n = std.unicode.utf8ByteSequenceLength(text[i]) catch return i;
+        if (n > text.len - i) return i;
+        switch (std.unicode.utf8Decode(text[i..][0..n]) catch return i) {
+            '\t', 0x0b, 0x0c, '\r', ' ', 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => i += n,
+            else => return i,
+        }
+    }
+    return i;
+}
+
 /// True when text is nothing to String.prototype.trim of JavaScript.
 fn isBlank(text: []const u8) bool {
-    var it: std.unicode.Utf8Iterator = .{ .bytes = text, .i = 0 };
-    if (!std.unicode.utf8ValidateSlice(text)) return false;
-    while (it.nextCodepoint()) |ch| switch (ch) {
-        '\t'...'\r', ' ', 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, 0xfeff => {},
-        else => return false,
-    };
-    return true;
+    return trim(text).len == 0;
+}
+
+/// String.prototype.trim of JavaScript.
+fn trim(text: []const u8) []const u8 {
+    var from: usize = 0;
+    while (true) {
+        from += blanks(text[from..]);
+        if (from == text.len or text[from] != '\n') break;
+        from += 1;
+    }
+    var to = from;
+    var i = from;
+    while (i < text.len) {
+        const n = blanks(text[i..]);
+        i += n;
+        if (i == text.len) break;
+        const blank = text[i] == '\n';
+        i += 1;
+        if (!blank) to = i;
+    }
+    return text[from..to];
 }
 
 /// Why a call that turns before (null: no file) into after is denied; null when
@@ -212,12 +306,20 @@ fn deny(a: Allocator, reason: []const u8) u8 {
     return 0;
 }
 
+/// The file the tools take file_path for: white space at its ends is cut off, ~ is
+/// the home directory, and . and .. are resolved in the text, as path.normalize does.
+fn filePath(a: Allocator, given: []const u8) Allocator.Error![]const u8 {
+    const path = trim(given);
+    const home = if (mem.startsWith(u8, path, "~/")) c.getenv("HOME") else null;
+    return std.fs.path.resolvePosix(a, if (home) |h| &.{ mem.span(h), path[2..] } else &.{path});
+}
+
 pub fn run(a: Allocator, input: []const u8) u8 {
     const root = std.json.parseFromSliceLeaky(std.json.Value, a, input, .{ .duplicate_field_behavior = .use_last }) catch return 0;
     const tool = str(root, "tool_name") orelse return 0;
     if (root != .object) return 0;
     const ti = root.object.get("tool_input") orelse return 0;
-    const path = str(ti, "file_path") orelse return 0;
+    const path = filePath(a, str(ti, "file_path") orelse return 0) catch return 0;
     if (path.len < 4 or !std.ascii.eqlIgnoreCase(path[path.len - 4 ..], ".edn")) return 0;
     const path_z = a.dupeSentinel(u8, path, 0) catch return 0;
     const before: ?[]const u8 = main_mod.readPath(path_z) catch return 0;
