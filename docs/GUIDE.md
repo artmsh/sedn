@@ -26,10 +26,10 @@ as `db/host` finds the symbol key `host`. A path has at most 512 segments, those
 counted.
 
 A segment that cannot index the collection it meets, such as a keyword in a vector or the index
-`010`, is an error in the ops above, while a lens names nothing there. A selector or `*` that
-matches nothing changes nothing and is no error. Where the collection is missing, `assoc-in` has
-only the segment to go by and takes a selector as a key: `(assoc-in [:hooks {:id :a} :on] true)`
-on `{}` gives `{:hooks {{:id :a} {:on true}}}`.
+`010`, is an error in the ops above, `get-in` and `dissoc-in` included, while a lens names nothing
+there. A selector or `*` that matches nothing changes nothing and is no error. At a map, or where the
+collection is missing, a selector is a key like any other: `(assoc-in [:hooks {:id :a} :on] true)` on
+`{}` gives `{:hooks {{:id :a} {:on true}}}`.
 
 A path finds a key or a set member as it is written: `10` does not find `0xA`, nor `"a"` the same
 string spelled with an escape, but the entries of a map or a set used as a key may stand in any
@@ -48,20 +48,19 @@ to reach the key `*` of a map.
 |---|---|
 | `assoc K V ...`, `dissoc K ...` | Set or remove entries; in a vector or a list K is an index. |
 | `merge MAP ...` | Set the entries of each map. |
-| `conj X ...` | Append to a vector, add to a set, prepend to a list; to a map add a map or a `[key value]` pair. |
+| `conj X ...` | Append to a vector, add to a set, prepend to a list; to a map add a map or a `[key value]` pair, and `nil` adds nothing. |
 | `into COLL ...` | `conj` of each element; those of a map are its `[key value]` entries. |
 | `inc`, `dec`, `+ N ...`, `- N ...`, `* N ...` | Arithmetic on decimal integers of 64 bits and finite floats. Any other number (`0x10`, `010`, `1/2`, `1N`, `##Inf`) and a result out of range are errors. |
-| `str X ...` | The text of `it` and of each X: strings by their characters, the rest as written. |
-| `sort` | Order the elements, or the entries of a map by key: decimal integers by value, then the rest, strings by their characters and all others by their text. `1/2`, `1.5` and `0x1` are therefore not in numeric order. |
-| `keys`, `vals` | A vector of them; the keys of `#:db{...}` with their namespace. |
+| `str X ...` | The text of `it` and of each X: a string or a character as what it stands for, `nil` as nothing, the rest as written. |
+| `sort` | Order the elements, or the entries of a map by key: decimal integers and finite floats by value, then the rest, strings by their characters and all others by their text, so `1/2`, `1N` and `0x1` are not in numeric order. |
+| `keys`, `vals` | A vector of them, `[]` for an empty map; the keys of `#:db{...}` with their namespace. |
 | `count`, `first`, `last` | Of a collection, not of a string. For a map an element is a `[key value]` entry; the first of nothing is `nil`. |
 | `not`, `identity` | As in Clojure. |
 
 On a missing value or `nil`, `conj` and `into` make a vector and `assoc` and `merge` a map; a
 function that has nothing to give for a missing key (`identity`, `first`, `sort`) writes nothing.
 An entry of a `#:db{...}` map keeps its full key wherever it goes. After a `get-in` the rest of the
-program works on what it selected, so
-`(get-in [:deps]) (keys)` prints the dependency names.
+program works on what it selected, so `(get-in [:deps]) (keys)` prints the dependency names.
 
 `$NAME` in a program stands for a value bound on the command line: `--arg NAME TEXT` binds a
 string, quoted and escaped, and `--edn NAME EDN` binds any form. That keeps shell quoting out of
@@ -139,10 +138,8 @@ same as another, the program fails rather than merge them as `into` would; a key
 keeps the first of them, as `conj` would, and a set member a path names can be replaced through
 a lens (`(update [:old] (put :new))`), which `update-in` refuses. An index from `indexed` cannot
 change. A `delete` whose focus is a whole top-level form, as in `(delete (conditionally {:id
-:old}))` on a file of several forms, removes that form, and the ops after it do not see it.
-
-A member or key nested more than 512 levels deep cannot be compared with others, so writing one
-into a set or as a key of a map is an error; one that was there is left alone.
+:old}))` on a file of several forms, removes that form, and the ops after it do not
+see it: they do not start on an empty document.
 
 ## Files
 
@@ -175,8 +172,8 @@ and a closer that had its own line. An element put at the front of a list goes a
 stands there. The lines sedn adds end as those around them do, in CR LF or LF, and are indented by
 characters. Removing an entry removes its line, or its share of one, with whatever stands between
 its key and its value. Other comments stay, except one that ends the removed entry's own line. A
-replaced value takes the place of the old one and the
-text around it does not move. sedn never reindents or reflows anything it was not asked to change.
+replaced value takes the place of the old one and the text around it does
+not move. sedn never reindents or reflows anything it was not asked to change.
 
 ## Claude Code hook
 
@@ -226,8 +223,13 @@ It does not see edits made from the shell (`sed -i`, a redirect).
 - A file of 2 GiB or more is refused.
 - A byte order mark is a syntax error.
 - The column in a message counts bytes.
-- `--check`, and so the hook, refuses more than 512 levels of nesting. So does a lens write into a
-  set, or a rename in a map, that is itself deeper than that.
+- `--check`, and so the hook, refuses more than 512 levels of nesting. A member or key nested deeper
+  cannot be compared with others, so writing one into a set or as a key of a map is an error; one
+  that was there is left alone.
+- An op is refused in a collection that holds a token clz-reader misreads: a symbol or keyword with a
+  colon inside (`:http://x.y/z`, `test:jvm`), or a character with a comment, a string or another
+  character right after it (`\a;why`). Elsewhere in the file such text stays as it is.
+- A comment ends at a line feed, not at a carriage return alone.
 
 ## How it works
 
