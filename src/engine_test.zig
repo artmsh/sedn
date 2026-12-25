@@ -45,6 +45,41 @@ fn fails(program: []const u8, input: []const u8, part: []const u8) !void {
     }
 }
 
+const Case = struct {
+    p: []const u8,
+    i: []const u8,
+    /// The result; null for a program that must fail.
+    w: ?[]const u8 = null,
+    /// $NAME and the form it is bound to.
+    binds: []const [2][]const u8 = &.{},
+    /// The reader refuses the input already, for a key it holds twice or an
+    /// integer literal past 128 bits, and so the result: only its bytes are
+    /// compared.
+    unread: bool = false,
+};
+
+/// Runs every case and reports all that differ, not the first alone.
+fn table(cases: []const Case) !void {
+    var bad: usize = 0;
+    for (cases) |c| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var e: Engine = .{ .a = a };
+        var binds: std.ArrayList(engine.Bind) = .empty;
+        for (c.binds) |b| try binds.append(a, .{ .name = b[0], .form = try e.atom(b[1]) });
+        e.binds = binds.items;
+        const got: ?[]const u8 = e.runText(c.p, c.i) catch |err| if (err == error.Fail) null else return err;
+        const why = if (c.unread or got == null) null else doc_mod.describe(a, got.?, false);
+        const same = if (c.w) |w| got != null and std.mem.eql(u8, w, got.?) else got == null;
+        if (same and why == null) continue;
+        bad += 1;
+        std.debug.print("{s}\n  on   {s}\n  want {s}\n  got  {s}\n", .{ c.p, c.i, c.w orelse "a failure", got orelse e.msg });
+        if (why) |w| std.debug.print("  which does not parse: {s}\n", .{w});
+    }
+    if (bad > 0) return error.CasesDiffer;
+}
+
 test "assoc-in replaces a value and leaves the rest byte for byte" {
     try t("(assoc-in [:a] 9)", "{:a 1 :b 2}", "{:a 9 :b 2}");
     try t("(assoc-in [:b :c] [1 2])",
@@ -87,7 +122,7 @@ test "a new entry follows the layout of the entries beside it" {
 test "a new entry goes after the comment that ends the last one" {
     try t("(assoc-in [:b] 2)", "{:a 1 ; one\n}", "{:a 1 ; one\n :b 2\n}");
     try t("(conj 3)", "[1 2 ; two\n]", "[1 2 ; two\n 3\n]");
-    try t("(conj 1)", "[;; nothing yet\n]", "[;; nothing yet\n1]");
+    try t("(conj 1)", "[;; nothing yet\n]", "[;; nothing yet\n1\n]");
     try t("(assoc-in [:b] 2)", "{:a 1\n ;; :old 0\n }", "{:a 1\n ;; :old 0\n :b 2\n }");
 }
 
@@ -533,6 +568,512 @@ test "lenses: review round 4" {
     try t("(update each identity)", "[{}{}]", "[{}{}]");
     try t("(update each identity)", "#{8 10r010}", "#{8 10r010}");
     try t("(update each (put ##NaN))", "#{1 2}", "#{##NaN ##NaN}");
+}
+
+test "arithmetic refuses the numbers it cannot do exactly" {
+    try table(&.{
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 0x10}" },
+        .{ .p = "(update-in [:n] + 0x10)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 017}" },
+        .{ .p = "(update-in [:n] + 017)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 08}" },
+        .{ .p = "(update-in [:n] + 08)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 010}" },
+        .{ .p = "(update-in [:n] + 010)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 2r101}" },
+        .{ .p = "(update-in [:n] + 2r101)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 9223372036854775808}" },
+        .{ .p = "(update-in [:n] + 9223372036854775808)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n -9223372036854775809}" },
+        .{ .p = "(update-in [:n] + -9223372036854775809)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 1/2}" },
+        .{ .p = "(update-in [:n] + 1/2)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 1N}" },
+        .{ .p = "(update-in [:n] + 1N)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 1.5M}" },
+        .{ .p = "(update-in [:n] + 1.5M)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n ##Inf}" },
+        .{ .p = "(update-in [:n] + ##Inf)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n ##-Inf}" },
+        .{ .p = "(update-in [:n] + ##-Inf)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n ##NaN}" },
+        .{ .p = "(update-in [:n] + ##NaN)", .i = "{:n 1}" },
+        .{ .p = "(update-in [:n] * 10)", .i = "{:n 1e308}" },
+        .{ .p = "(update-in [:n] inc)", .i = "{:n 1e400}" },
+        .{ .p = "(+ 1e400)", .i = "1" },
+        .{ .p = "(+ 1 0x10)", .i = "1" },
+        .{ .p = "(- 1/2)", .i = "1.5" },
+        .{ .p = "(inc)", .i = "9007199254740993", .w = "9007199254740994" },
+        .{ .p = "(+ 1 0.5)", .i = "9007199254740993", .w = "9007199254740994.0" },
+        .{ .p = "(+ 1 0.5)", .i = "9223372036854775807" },
+        .{ .p = "(inc)", .i = "08.5", .w = "9.5" },
+    });
+}
+
+test "a function takes * and {:k v} as plain keys" {
+    try table(&.{
+        .{ .p = "(merge {* 5})", .i = "{:a 1 :b 2}", .w = "{:a 1 :b 2 * 5}" },
+        .{ .p = "(conj [* 5])", .i = "{:a 1 :b 2}", .w = "{:a 1 :b 2 * 5}" },
+        .{ .p = "(into {* 5})", .i = "{:a 1 :b 2}", .w = "{:a 1 :b 2 * 5}" },
+        .{ .p = "(update-in [:m] merge {* 5})", .i = "{}", .w = "{:m {* 5}}" },
+        .{ .p = "(assoc * 5)", .i = "{:a 1 * 2}", .w = "{:a 1 * 5}" },
+        .{ .p = "(dissoc *)", .i = "{:a 1 * 2}", .w = "{:a 1}" },
+        .{ .p = "(assoc {:id 1} 0)", .i = "[{:id 1}]" },
+        .{ .p = "(update-in [:m] assoc * 1)", .i = "{:m {:a 0}}", .w = "{:m {:a 0 * 1}}" },
+        .{ .p = "(update each (assoc {:id 1} 2))", .i = "[{{:id 1} 1}]", .w = "[{{:id 1} 2}]" },
+        .{ .p = "(dissoc {:id 1})", .i = "#{{:id 1 :n 2} {:id 1}}", .w = "#{{:id 1 :n 2}}" },
+        .{ .p = "(dissoc {:id 1})", .i = "[{:id 1}]" },
+        .{ .p = "(assoc-in [*] 1)", .i = "{* 0 :a 0}", .w = "{* 1 :a 1}" },
+    });
+}
+
+test "entries of a #:ns map keep their full keys when they are merged" {
+    try table(&.{
+        .{ .p = "(merge #:db{:host 1})", .i = "{:a 1}", .w = "{:a 1 :db/host 1}" },
+        .{ .p = "(conj #:db{:host 1})", .i = "{:a 1}", .w = "{:a 1 :db/host 1}" },
+        .{ .p = "(into #:db{:host 1})", .i = "{:a 1}", .w = "{:a 1 :db/host 1}" },
+        .{ .p = "(merge #:db{:host 9})", .i = "{:db/host 1 :host 2}", .w = "{:db/host 9 :host 2}" },
+        .{ .p = "(merge #:db{:host 9 :_/x 2})", .i = "#:db{:host 1}", .w = "#:db{:host 9 :_/x 2}" },
+        .{ .p = "(merge #:web{:port 1})", .i = "#:db{:host 1}", .w = "#:db{:host 1 :web/port 1}" },
+        .{ .p = "(merge #:db{s 1 :_/x 2 \"k\" 3 :o/y 4})", .i = "{}", .w = "{db/s 1 :x 2 \"k\" 3 :o/y 4}" },
+        .{ .p = "(update-in [:a] merge #:db{:host 1})", .i = "{}", .w = "{:a {:db/host 1}}" },
+    });
+}
+
+test "a value put after its neighbour with no space between keeps apart when edited again" {
+    try table(&.{
+        .{ .p = "(update (conditionally vector?) (put #tag [])) (update (conditionally vector?) conj 1)", .i = "a[]", .w = "a #tag [1]" },
+        .{ .p = "(update (conditionally vector?) (put #tag [])) (update (conditionally vector?) (put #tag [1])) (update (conditionally vector?) conj 2)", .i = "a[]", .w = "a #tag [1 2]" },
+        .{ .p = "(assoc-in [1] #tag []) (update-in [1] conj 1)", .i = "[a[]]", .w = "[a #tag [1]]" },
+        .{ .p = "(update-in [0] conj 3)", .i = "[[1][2]]", .w = "[[1 3][2]]" },
+        .{ .p = "(conj 3)", .i = "[1][2]", .w = "[1 3][2 3]" },
+        .{ .p = "(update-in [:a] assoc :x 1)", .i = "{:a{}:b{}}", .w = "{:a{:x 1}:b{}}" },
+    });
+}
+
+test "a new key that reads as one already there is refused" {
+    try table(&.{
+        .{ .p = "(assoc-in [1] :b)", .i = "{0x1 :a}" },
+        .{ .p = "(assoc-in [1] :b)", .i = "{+1 :a}" },
+        .{ .p = "(assoc-in [1N] :b)", .i = "{1 :a}" },
+        .{ .p = "(assoc-in [\"a\"] :b)", .i = "{\"\\u0061\" :a}" },
+        .{ .p = "(assoc-in [(1 2)] :b)", .i = "{[1 2] :a}" },
+        .{ .p = "(assoc-in [1.00] :b)", .i = "{1.0 :a}" },
+        .{ .p = "(assoc-in [#{+1 2}] :b)", .i = "{#{1 2} :a}" },
+        .{ .p = "(assoc 1 :b)", .i = "{0x1 :a}" },
+        .{ .p = "(merge {1 :b})", .i = "{0x1 :a}" },
+        .{ .p = "(conj {1 :b})", .i = "{0x1 :a}" },
+        .{ .p = "(conj [1 :b])", .i = "{0x1 :a}" },
+        .{ .p = "(into {1 :b})", .i = "{0x1 :a}" },
+        .{ .p = "(merge {1 :x} {+1 :y})", .i = "{}" },
+        .{ .p = "(assoc-in [1 :x] :b)", .i = "{0x1 {}}" },
+        .{ .p = "(assoc-in [:_/x] 2)", .i = "#:db{:_/x 1}" },
+        .{ .p = "(assoc-in [1/2] :b)", .i = "{2/4 :a}" },
+        .{ .p = "(assoc-in [\\a] :b)", .i = "{\\u0061 :a}" },
+        .{ .p = "(assoc-in [##Inf] :b)", .i = "{1e1000 :a}" },
+        .{ .p = "(assoc-in [{:db/x 1}] :b)", .i = "{#:db{:x 1} :a}" },
+        .{ .p = "(assoc-in [2/1] :b)", .i = "{2 :a}" },
+        .{ .p = "(assoc-in [#a 1] :b)", .i = "{#b 1 :a}", .w = "{#b 1 :a #a 1 :b}" },
+        .{ .p = "(assoc-in [\"b\"] :b)", .i = "{\"\\u0061\" :a}", .w = "{\"\\u0061\" :a \"b\" :b}" },
+        .{ .p = "(assoc-in [1.0] :b)", .i = "{1 :a}", .w = "{1 :a 1.0 :b}" },
+        .{ .p = "(merge {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 1 :b})", .i = "{0x1 :a}" },
+        .{ .p = "(merge {:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9 :a 2})", .i = "{:a 1 :k3 :old}", .w = "{:a 2 :k3 3 :k0 0 :k1 1 :k2 2 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9}" },
+        .{ .p = "(merge #:db{:k0 0 :k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9})", .i = "#:db{:k3 :old}", .w = "#:db{:k3 3 :k0 0 :k1 1 :k2 2 :k4 4 :k5 5 :k6 6 :k7 7 :k8 8 :k9 9}" },
+        .{ .p = "(assoc-in [+1] :c)", .i = "{1 :a +1 :b}", .w = "{1 :a +1 :c}", .unread = true },
+    });
+}
+
+test "conj and into add no member the set already holds" {
+    try table(&.{
+        .{ .p = "(conj +1)", .i = "#{ 1 }", .w = "#{ 1 }" },
+        .{ .p = "(conj \"a\")", .i = "#{\"\\u0061\"}", .w = "#{\"\\u0061\"}" },
+        .{ .p = "(conj (1 2))", .i = "#{[1 2]}", .w = "#{[1 2]}" },
+        .{ .p = "(into [1 0x1])", .i = "#{1N}", .w = "#{1N}" },
+        .{ .p = "(into [2 +2])", .i = "#{1}", .w = "#{1 2}" },
+        .{ .p = "(conj 1.0)", .i = "#{1}", .w = "#{1 1.0}" },
+        .{ .p = "(conj 1/2 \\a)", .i = "#{2/4 \\u0061}", .w = "#{2/4 \\u0061}" },
+        .{ .p = "(conj #{+2 1})", .i = "#{#{1 2}}", .w = "#{#{1 2}}" },
+        .{ .p = "(into [10 11 12 13 14 15 16 17 18 19 +10 0xB 20])", .i = "#{12 1}", .w = "#{12 1 10 11 13 14 15 16 17 18 19 20}" },
+        .{ .p = "(conj 2)", .i = "#{1 +1}", .w = "#{1 +1 2}", .unread = true },
+        .{ .p = "(into [10 11 12 13 14 15 16 17 18 19])", .i = "#{1 +1}", .w = "#{1 +1 10 11 12 13 14 15 16 17 18 19}", .unread = true },
+    });
+}
+
+test "a program value with a key or a member twice is refused once its names are bound" {
+    try table(&.{
+        .{ .p = "(assoc-in [:m] {$k 1 :a 2})", .i = "{}", .binds = &.{.{ "k", ":a" }} },
+        .{ .p = "(assoc-in [:m] #{$k 1})", .i = "{}", .binds = &.{.{ "k", "+1" }} },
+        .{ .p = "(assoc-in [:m] {$k 1 $j 2})", .i = "{}", .binds = &.{ .{ "k", "1" }, .{ "j", "0x1" } } },
+        .{ .p = "(assoc-in [:m] {1 :a 1N :b})", .i = "{}" },
+        .{ .p = "(assoc-in [:m] [{:x #{[1] (1)}}])", .i = "{}" },
+        .{ .p = "(assoc-in [:m] {$k 1 :a 2})", .i = "{}", .w = "{:m {:b 1 :a 2}}", .binds = &.{.{ "k", ":b" }} },
+        .{ .p = "(assoc-in [:m] {$k 1 $j 2})", .i = "{}", .w = "{:m {1 1 2 2}}", .binds = &.{ .{ "k", "1" }, .{ "j", "2" } } },
+    });
+}
+
+test "a key or a member twice in the input passes through when nothing touches it" {
+    try table(&.{
+        .{ .p = "(assoc-in [:b] 2)", .i = "{1 :a +1 :c :b 1}", .w = "{1 :a +1 :c :b 2}", .unread = true },
+        .{ .p = "(update [{:id 1}] assoc :x 1)", .i = "#{1 +1 {:id 1}}", .w = "#{1 +1 {:id 1 :x 1}}", .unread = true },
+        .{ .p = "(update (*> all-keys (conditionally #{:b})) (put :c))", .i = "{:a 1 :a 2 :b 3}", .w = "{:a 1 :a 2 :c 3}", .unread = true },
+        .{ .p = "(update [:x] (put :y))", .i = "#{1 +1 :x}", .w = "#{1 +1 :y}", .unread = true },
+        .{ .p = "(update (only string?) str \"x\")", .i = "#{1 +1 :a}", .w = "#{1 +1 :a}", .unread = true },
+        .{ .p = "(update each identity)", .i = "#{1 +1}", .w = "#{1 +1}", .unread = true },
+        .{ .p = "(delete (only nil?))", .i = "#{1 +1 2}", .w = "#{1 +1 2}", .unread = true },
+        .{ .p = "(update (*> all-keys (conditionally string?)) str \"x\")", .i = "{:a 1 :a 2}", .w = "{:a 1 :a 2}", .unread = true },
+        .{ .p = "(update all-values identity)", .i = "{[1] 1 [1] 2}", .w = "{[1] 1 [1] 2}", .unread = true },
+        .{ .p = "(update [:zz] (put 1))", .i = "#{1 +1}", .w = "#{1 +1}", .unread = true },
+        .{ .p = "(update (*> each (conditionally map?) (in [:zz])) inc)", .i = "#{1 +1 {}}", .w = "#{1 +1 {}}", .unread = true },
+        .{ .p = "(delete (*> each [:x]))", .i = "#{1 +1 {:x 1 :y 2}}", .w = "#{1 +1 {:y 2}}", .unread = true },
+        .{ .p = "(update (only #{+1}) (put 2))", .i = "#{1 +1 2}", .w = "#{1 2}", .unread = true },
+    });
+}
+
+test "conj onto a list puts the new element after a leading comment, laid out as the others" {
+    try table(&.{
+        .{ .p = "(conj 0)", .i = "(1 2)", .w = "(0 1 2)" },
+        .{ .p = "(conj 0)", .i = "(\n 1\n 2)", .w = "(\n 0\n 1\n 2)" },
+        .{ .p = "(conj 0)", .i = "( ; head\n 1 2)", .w = "( ; head\n 0 1 2)" },
+        .{ .p = "(conj 0)", .i = "(;; first\n 1\n ;; second\n 2)", .w = "(;; first\n 0\n 1\n ;; second\n 2)" },
+        .{ .p = "(conj 0)", .i = "(1\n 2\n 3)", .w = "(0\n 1\n 2\n 3)" },
+        .{ .p = "(conj 0)", .i = "(1, 2)", .w = "(0, 1, 2)" },
+        .{ .p = "(conj 0)", .i = "(1 ; one\n 2)", .w = "(0\n 1 ; one\n 2)" },
+        .{ .p = "(conj 0)", .i = "(\n 1 2)", .w = "(\n 0 1 2)" },
+        .{ .p = "(conj 0)", .i = "(1)", .w = "(0 1)" },
+        .{ .p = "(conj 0)", .i = "(1\n )", .w = "(0\n 1\n )" },
+        .{ .p = "(conj 0)", .i = "(#_x 1)", .w = "(0 #_x 1)" },
+        .{ .p = "(conj 1 2)", .i = "()", .w = "(2 1)" },
+        .{ .p = "(into [1 2 3])", .i = "(\n  0)", .w = "(\n  3\n  2\n  1\n  0)" },
+        .{ .p = "(conj 0)", .i = "( ; head\n 1\n )", .w = "( ; head\n 0\n 1\n )" },
+    });
+}
+
+test "into, first, last, keys: entries and keys as Clojure gives them" {
+    try table(&.{
+        .{ .p = "(into [2 3] (4))", .i = "[1]", .w = "[1 2 3 4]" },
+        .{ .p = "(into [2 3])", .i = "(1)", .w = "(3 2 1)" },
+        .{ .p = "(into [1 2])", .i = "#{1}", .w = "#{1 2}" },
+        .{ .p = "(into {:b 2 :c 3})", .i = "{:a 1}", .w = "{:a 1 :b 2 :c 3}" },
+        .{ .p = "(into [[:b 2]])", .i = "{:a 1}", .w = "{:a 1 :b 2}" },
+        .{ .p = "(into {:b 2 :c 3})", .i = "[1]", .w = "[1 [:b 2] [:c 3]]" },
+        .{ .p = "(into {:b 2})", .i = "#{1}", .w = "#{1 [:b 2]}" },
+        .{ .p = "(into nil)", .i = "[1]", .w = "[1]" },
+        .{ .p = "(into 5)", .i = "[1]" },
+        .{ .p = "(keys)", .i = "{:a 1 #_x :b 2}", .w = "[:a :b]" },
+        .{ .p = "(vals)", .i = "{:a 1 :b [2]}", .w = "[1 [2]]" },
+        .{ .p = "(count)", .i = "{:a 1 :b 2}", .w = "2" },
+        .{ .p = "(count)", .i = "[1 #_2 3]", .w = "2" },
+        .{ .p = "(count)", .i = "nil", .w = "0" },
+        .{ .p = "(first)", .i = "[1 2]", .w = "1" },
+        .{ .p = "(last)", .i = "(1 2)", .w = "2" },
+        .{ .p = "(first)", .i = "{:a 1 :b 2}", .w = "[:a 1]" },
+        .{ .p = "(last)", .i = "{:a 1 :b 2}", .w = "[:b 2]" },
+        .{ .p = "(keys)", .i = "#:db{:host 1 :_/x 2 :o/y 3 s 4}", .w = "[:db/host :x :o/y db/s]" },
+        .{ .p = "(first)", .i = "#:db{:host 1}", .w = "[:db/host 1]" },
+        .{ .p = "(update-in [:a] first)", .i = "{:a []}", .w = "{:a nil}" },
+        .{ .p = "(count)", .i = "#q [1 2]", .w = "2" },
+        .{ .p = "(keys)", .i = "[1]" },
+        .{ .p = "(count)", .i = "5" },
+        .{ .p = "(into #:db{:a 1})", .i = "[]", .w = "[[:db/a 1]]" },
+        .{ .p = "(update-in [:v] into {:a 1})", .i = "{}", .w = "{:v [[:a 1]]}" },
+        .{ .p = "(last)", .i = "#:db{:a 1 s 2}", .w = "[db/s 2]" },
+        .{ .p = "(first)", .i = "{}", .w = "nil" },
+        .{ .p = "(get-in [:m]) (first) (first)", .i = "{:m {:a 1}}", .w = ":a\n" },
+        .{ .p = "(update each last)", .i = "{:a 1}" },
+    });
+}
+
+test "a function refuses arguments it does not take" {
+    try table(&.{
+        .{ .p = "(update-in [:a] not 1)", .i = "{:a true}" },
+        .{ .p = "(count 1)", .i = "[1]" },
+        .{ .p = "(sort >)", .i = "[1 2]" },
+        .{ .p = "(keys :a)", .i = "{:a 1}" },
+        .{ .p = "(vals 1)", .i = "{:a 1}" },
+        .{ .p = "(first 2)", .i = "[1 2]" },
+        .{ .p = "(last 2)", .i = "[1 2]" },
+        .{ .p = "(identity 1)", .i = "[1 2]" },
+        .{ .p = "(update [:zz] sort >)", .i = "{}" },
+        .{ .p = "(update [:zz] (count 1))", .i = "{}" },
+    });
+}
+
+test "a bound name stands anywhere in a program" {
+    try table(&.{
+        .{ .p = "(assoc-in [:a] #inst $d)", .i = "{}", .w = "{:a #inst \"2020-01-01\"}", .binds = &.{.{ "d", "\"2020-01-01\"" }} },
+        .{ .p = "(assoc-in [:a] ^{:doc $d} {:x 1})", .i = "{}", .w = "{:a ^{:doc \"t\"} {:x 1}}", .binds = &.{.{ "d", "\"t\"" }} },
+        .{ .p = "(assoc-in [:a] ^$m [1])", .i = "{}", .w = "{:a ^:k [1]}", .binds = &.{.{ "m", ":k" }} },
+        .{ .p = "(assoc-in [:a] #tag [$d])", .i = "{}", .w = "{:a #tag [\"t\"]}", .binds = &.{.{ "d", "\"t\"" }} },
+        .{ .p = "(assoc-in [:a] $nope)", .i = "{}" },
+        .{ .p = "(assoc-in [:a] [1 {:b $nope}])", .i = "{}" },
+        .{ .p = "(assoc-in [:a] $v)", .i = "{}", .w = "{:a $x}", .binds = &.{.{ "v", "$x" }} },
+        .{ .p = "(assoc-in [:a] \"$v\")", .i = "{}", .w = "{:a \"$v\"}", .binds = &.{.{ "v", "1" }} },
+        .{ .p = "(assoc-in [:a] [1 #_$nope])", .i = "{}", .w = "{:a [1 #_$nope]}" },
+        .{ .p = "(assoc-in [:a] #inst $nope)", .i = "{}" },
+        .{ .p = "(assoc-in [:a] ^{:doc $nope} {:x 1})", .i = "{}" },
+        .{ .p = "(assoc-in [:a] #foo [#bar $d])", .i = "{}", .w = "{:a #foo [#bar \"t\"]}", .binds = &.{.{ "d", "\"t\"" }} },
+        .{ .p = "(assoc-in [:a] '$x)", .i = "{}", .w = "{:a '1}", .binds = &.{.{ "x", "1" }} },
+        .{ .p = "(assoc-in [:a] ^$m x)", .i = "{}", .binds = &.{.{ "m", "5" }} },
+        .{ .p = "(assoc-in [:a] ^$m x)", .i = "{}", .w = "{:a ^{:k 1} x}", .binds = &.{.{ "m", "{:k 1}" }} },
+        .{ .p = "(assoc-in [:a] #$t [1])", .i = "{}", .binds = &.{.{ "t", "x" }} },
+        .{ .p = "(assoc-in [:a] [\"x\"$n\"y\"])", .i = "{}", .w = "{:a [\"x\" 1 \"y\"]}", .binds = &.{.{ "n", "1" }} },
+        .{ .p = "(assoc-in [:a] [$n #_($n $nope) ; $nope\n 2])", .i = "{}", .w = "{:a [1 #_($n $nope) ; $nope\n 2]}", .binds = &.{.{ "n", "1" }} },
+        .{ .p = "(assoc-in [:a] $v)", .i = "{}", .w = "{:a [1 ; one\n 2]}", .binds = &.{.{ "v", "[1 ; one\n 2]" }} },
+        .{ .p = "(assoc-in [$k $k] $k)", .i = "{}", .w = "{x {x x}}", .binds = &.{.{ "k", "x" }} },
+    });
+}
+
+test "a path of more than 512 segments is refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const forms = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "(assoc-in [", ":a ", "] 1)" },
+        .{ "(get-in [", ":a ", "])" },
+        .{ "(dissoc-in [", ":a ", "])" },
+        .{ "(update (*> ", "each ", ") inc)" },
+        .{ "(view (+> it (*> ", "[:a] ", ")))" },
+        .{ "(view (in [", ":a ", "] 1))" },
+    };
+    for (forms) |f| for ([_]struct { usize, bool }{ .{ 500, true }, .{ 513, false }, .{ 100_000, false } }) |n| {
+        var e: Engine = .{ .a = a };
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, f[0]);
+        for (0..n[0]) |_| try text.appendSlice(a, f[1]);
+        try text.appendSlice(a, f[2]);
+        const got = e.runText(text.items, "{}");
+        if (n[1]) {
+            _ = try got;
+        } else {
+            if (got) |_| return error.ExpectedFailure else |err| try testing.expectEqual(error.Fail, err);
+            try testing.expect(std.mem.find(u8, e.msg, "512") != null);
+        }
+    };
+}
+
+test "lenses: a symbol a #:ns map writes as _/nil is not nil" {
+    try table(&.{
+        .{ .p = "(delete (select-entries [nil]))", .i = "#:db{_/nil 1 nil 2}", .w = "#:db{_/nil 1}" },
+        .{ .p = "(get-in [nil])", .i = "#:db{_/nil 1}", .w = "" },
+        .{ .p = "(view (select-entries [nil]))", .i = "#:db{_/nil 1 nil 2}", .w = "[nil 2]\n" },
+        .{ .p = "(merge #:db{_/nil 1})", .i = "{}" },
+    });
+}
+
+test "lenses: renamed keys are checked once the op is done, in what is left" {
+    try table(&.{
+        .{ .p = "(update (+> (*> all-keys (conditionally #{1})) (*> all-keys (conditionally #{+2}))) inc)", .i = "{1 :a +2 :b}", .w = "{2 :a 3 :b}" },
+        .{ .p = "(delete (+> (*> [:x] all-keys [0]) [:x]))", .i = "{:x {[1 9] :a [2 9] :b}}", .w = "{}" },
+        .{ .p = "(delete (+> (*> [:x] all-keys [0]) it))", .i = "{:x {[1 9] :a [2 9] :b}}", .w = "" },
+        .{ .p = "(delete (+> (*> [:x] each [0]) [:x]))", .i = "{:x #{[1 9] [2 9]} :y 1}", .w = "{:y 1}" },
+        .{ .p = "(update (*> all-keys (conditionally #{1})) inc)", .i = "{1 :a +2 :b}" },
+    });
+}
+
+test "lenses: ratios, characters, infinities and tags compare as the reader does" {
+    try table(&.{
+        .{ .p = "(update (only string?) (put 1/2))", .i = "#{2/4 \"x\"}", .w = "#{2/4}" },
+        .{ .p = "(update (only string?) (put \\a))", .i = "#{\\u0061 \"x\"}", .w = "#{\\u0061}" },
+        .{ .p = "(update (only string?) (put ##Inf))", .i = "#{1e1000 \"x\"}", .w = "#{1e1000}" },
+        .{ .p = "(update (only string?) (put 1))", .i = "#{#a #b 0 #a#b 0 \"x\"}", .w = "#{#a #b 0 #a#b 0 1}" },
+        .{ .p = "(update (only string?) (put #a #b 0))", .i = "#{#a #b 0 \"x\"}", .w = "#{#a #b 0}" },
+        .{ .p = "(update (only string?) (put 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF))", .i = "#{340282366920938463463374607431768211455 \"x\"}", .w = "#{340282366920938463463374607431768211455}" },
+    });
+}
+
+test "lenses: a rename that changes only the key's metadata is written" {
+    try table(&.{
+        .{ .p = "(update all-keys (put ^:private foo))", .i = "{foo 1}", .w = "{^:private foo 1}" },
+        .{ .p = "(update all-keys (put foo))", .i = "{^:private foo 1}", .w = "{foo 1}" },
+        .{ .p = "(update all-keys (put ^:private db/foo))", .i = "#:db{foo 1}", .w = "#:db{^:private foo 1}" },
+        .{ .p = "(update all-keys (put foo))", .i = "{foo 1}", .w = "{foo 1}" },
+        .{ .p = "(view all-keys)", .i = "#:db{^:m a 1}", .w = "^:m db/a\n" },
+    });
+}
+
+test "lenses: integers by value, whatever their length and base" {
+    try table(&.{
+        .{ .p = "(view (only integer?))", .i = "[2/1]", .w = "2/1\n" },
+        .{ .p = "(view (only int?))", .i = "[9223372036854775808]", .w = "" },
+        .{ .p = "(view (only odd?))", .i = "[0x100000000000000000000000000000000000001]", .w = "0x100000000000000000000000000000000000001\n", .unread = true },
+        .{ .p = "(view (only int?))", .i = "[1 9223372036854775807 -9223372036854775809 0x7FFFFFFFFFFFFFFF 0xFFFFFFFFFFFFFFFF 1N 2/1 3/2]", .w = "1\n9223372036854775807\n0x7FFFFFFFFFFFFFFF\n" },
+        .{ .p = "(view (only (every-pred integer? odd?)))", .i = "[3/1 4/2 3/2 7N]", .w = "3/1\n7N\n" },
+        .{ .p = "(view (only even?))", .i = "[0x100000000000000000000000000000000000002 3r11111111111111111111111111111111111111111111111111111111111111111111111111111111111]", .w = "0x100000000000000000000000000000000000002\n", .unread = true },
+        .{ .p = "(view (only zero?))", .i = "[0x000000000000000000000000000000000000000 36rZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ -0xF00000000000000000000000000000000000000]", .w = "0x000000000000000000000000000000000000000\n" },
+    });
+}
+
+test "lenses: a bound collection is a copy of its own in every place" {
+    try table(&.{
+        .{ .p = "(assoc-in [[$n]] :v) (update (*> (conditionally :x) all-keys (conditionally vector?)) conj 2)", .i = "{:x 1} {}", .w = "{:x 1 [1 2] :v} {[1] :v}", .binds = &.{.{ "n", "1" }} },
+        .{ .p = "(assoc-in [:a] $v) (assoc-in [:b] $v) (update-in [:a] conj 2)", .i = "{:z 0}", .w = "{:z 0 :a [1 2] :b [1]}", .binds = &.{.{ "v", "[1]" }} },
+        .{ .p = "(assoc-in [:a] [$v]) (update (*> (conditionally :x) [:a]) conj 2)", .i = "{:x 1} {}", .w = "{:x 1 :a [[1] 2]} {:a [[1]]}", .binds = &.{.{ "v", "[1]" }} },
+    });
+}
+
+test "lenses: a selector in #:ns form matches by its full keys" {
+    try table(&.{
+        .{ .p = "(view (only #:db{:x 1}))", .i = "[{:x 1} {:db/x 1}]", .w = "{:db/x 1}\n" },
+        .{ .p = "(get-in [#:db{:x 1} :y])", .i = "[{:x 1 :y 2} #:db{:x 1 :_/y 3}]", .w = "3\n" },
+    });
+}
+
+test "lenses: first and last of an empty collection are nil" {
+    try table(&.{
+        .{ .p = "(update [:a] first) (view [:a])", .i = "{:a []}", .w = "nil\n" },
+        .{ .p = "(update [:a] first) (get-in [:a])", .i = "{:a []}", .w = "nil\n" },
+        .{ .p = "(update [:a] last) (update (*> [:a] (conditionally nil?)) (put 1))", .i = "{:a ()}", .w = "{:a 1}" },
+        .{ .p = "(update-in [:zz] first)", .i = "{:a 1}", .w = "{:a 1}" },
+    });
+}
+
+test "an added line ends as the lines around it do" {
+    try table(&.{
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a 1\r\n :b 2}\r\n", .w = "{:a 1\r\n :b 2\r\n :c 3}\r\n" },
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a 1\r\n :b 2 ; b\r\n }", .w = "{:a 1\r\n :b 2 ; b\r\n :c 3\r\n }" },
+        .{ .p = "(dissoc-in [:b])", .i = "{:a 1\r\n :b 2 ; b\r\n :c 3}", .w = "{:a 1\r\n :c 3}" },
+        .{ .p = "(assoc-in [:a] 1)", .i = "; c\r\n", .w = "; c\r\n{:a 1}\r\n" },
+        .{ .p = "(conj 0)", .i = "(1\r\n 2)", .w = "(0\r\n 1\r\n 2)" },
+        .{ .p = "(conj 1 2)", .i = "[;; a\r\n]", .w = "[;; a\r\n1\r\n2\r\n]" },
+        .{ .p = "(dissoc-in [:a])", .i = "{:a 1 ; a\r\n ;; up\r\n :b 2}", .w = "{\r\n ;; up\r\n :b 2}" },
+        .{ .p = "(dissoc-in [:c])", .i = "{:b 2 ; b\r\n :c 3}", .w = "{:b 2 ; b\r\n}" },
+        .{ .p = "(assoc-in [:a :y] 2)", .i = "{:a {:x\r\n     1}}", .w = "{:a {:x\r\n     1\r\n     :y 2}}" },
+        .{ .p = "(assoc-in [:a] 1)", .i = "; c", .w = "; c\n{:a 1}\n" },
+    });
+}
+
+test "an added entry leaves commas, blank lines and the line of the closer" {
+    try table(&.{
+        .{ .p = "(assoc-in [:a] 1)", .i = "{}", .w = "{:a 1}" },
+        .{ .p = "(conj 1)", .i = "[ ]", .w = "[1]" },
+        .{ .p = "(conj 1)", .i = "[ ; none yet\n ]", .w = "[ ; none yet\n 1\n ]" },
+        .{ .p = "(conj 1)", .i = "[#_x]", .w = "[#_x 1]" },
+        .{ .p = "(conj 1)", .i = "[\n #_x\n ]", .w = "[\n #_x\n 1\n ]" },
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a 1,\n :b 2,\n}", .w = "{:a 1,\n :b 2,\n :c 3\n}" },
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a 1\n :b 2\n\n}", .w = "{:a 1\n :b 2\n :c 3\n\n}" },
+        .{ .p = "(conj 1)", .i = "[\n]", .w = "[1\n]" },
+        .{ .p = "(conj 1)", .i = "[\n ;; x\n]", .w = "[\n ;; x\n 1\n]" },
+        .{ .p = "(conj 3)", .i = "[1, 2,\n]", .w = "[1, 2, 3\n]" },
+        .{ .p = "(conj 3)", .i = "[1 2,]", .w = "[1 2 3,]" },
+        .{ .p = "(assoc-in [:b] 2)", .i = "{:a 1, ; one\n\n}", .w = "{:a 1, ; one\n :b 2\n\n}" },
+        .{ .p = "(conj 3 4)", .i = "[1\n 2,\n\n ]", .w = "[1\n 2,\n 3\n 4\n\n ]" },
+    });
+}
+
+test "an added line is indented by characters, from where the collection stands" {
+    try table(&.{
+        .{ .p = "(update-in [:k 0] conj 3) (update-in [:k] conj 4)", .i = "{:k [[1\n      2]]}", .w = "{:k [[1\n      2\n      3]\n     4]}" },
+        .{ .p = "(update-in [\"имя\"] assoc :b 2)", .i = "{\"имя\" {:a 1\n        }}", .w = "{\"имя\" {:a 1\n        :b 2\n        }}" },
+        .{ .p = "(assoc-in [:b] 2)", .i = "\t{:a 1\n\t}", .w = "\t{:a 1\n\t :b 2\n\t}" },
+        .{ .p = "(assoc-in [:kkkkkkk] {:a\n 1}) (assoc-in [:kkkkkkk :b] 2)", .i = "{}", .w = "{:kkkkkkk {:a\n 1\n :b 2}}" },
+        .{ .p = "(update-in [:k 0] inc) (update-in [:k] conj 4)", .i = "{:k [1\n    ]}", .w = "{:k [2\n     4\n    ]}" },
+        .{ .p = "(update-in [:k] conj 2)", .i = "{:k ^:m #{1\n }}", .w = "{:k ^:m #{1\n          2\n }}" },
+    });
+}
+
+test "sort takes strings by their characters" {
+    try table(&.{
+        .{ .p = "(sort)", .i = "[\"a b\" \"a\"]", .w = "[\"a\" \"a b\"]" },
+        .{ .p = "(sort)", .i = "[\"a!\" \"a\"]", .w = "[\"a\" \"a!\"]" },
+        .{ .p = "(sort)", .i = "[\"a!\" \"a\\tb\"]", .w = "[\"a\\tb\" \"a!\"]" },
+        .{ .p = "(sort)", .i = "{\"b c\" 1 \"b\" 2}", .w = "{\"b\" 2 \"b c\" 1}" },
+        .{ .p = "(sort)", .i = "[\"b\" :a 2 \"a\"]", .w = "[2 \"a\" \"b\" :a]" },
+    });
+}
+
+test "an index is a plain decimal integer" {
+    try table(&.{
+        .{ .p = "(get-in [010])", .i = "[0 1 2 3 4 5 6 7 8 9 10]" },
+        .{ .p = "(get-in [0x1])", .i = "[0 1]" },
+        .{ .p = "(get-in [1N])", .i = "[0 1]" },
+        .{ .p = "(view (xth 010))", .i = "[0 1 2 3 4 5 6 7 8 9 10]" },
+        .{ .p = "(get-in [+1])", .i = "[0 1]", .w = "1\n" },
+        .{ .p = "(get-in [01])", .i = "[1 2]" },
+        .{ .p = "(assoc-in [00] 1)", .i = "[1 2]" },
+        .{ .p = "(view (xth 010))", .i = "[1 2]" },
+    });
+}
+
+test "merge of an empty map makes a map of nothing" {
+    try table(&.{
+        .{ .p = "(merge {:a 9 :c 3} nil {:c 4})", .i = "{:a 1, :b 2}", .w = "{:a 9, :b 2, :c 4}" },
+        .{ .p = "(merge [1])", .i = "{}" },
+        .{ .p = "(merge {:a 1})", .i = "[1]" },
+        .{ .p = "(update-in [:m] merge {:a 1})", .i = "{}", .w = "{:m {:a 1}}" },
+        .{ .p = "(update-in [:m] merge {})", .i = "{:x 1}", .w = "{:x 1 :m {}}" },
+        .{ .p = "(update-in [:m] merge nil)", .i = "{:x 1}", .w = "{:x 1}" },
+        .{ .p = "(update-in [:m] merge nil {})", .i = "{:x 1}", .w = "{:x 1 :m {}}" },
+    });
+}
+
+test "adding n elements takes memory in proportion to n" {
+    const n = 4000;
+    for ([_][2][]const u8{ .{ "(into [", "[]" }, .{ "(into [", "()" }, .{ "(into [", "#{}" }, .{ "(merge {", "{}" }, .{ "(assoc ", "{}" } }) |c| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, c[0]);
+        for (0..n) |i| try text.print(a, "{d} ", .{i});
+        try text.appendSlice(a, if (c[0][1] == 'i') "])" else if (c[0][1] == 'm') "})" else ")");
+        var e: Engine = .{ .a = a };
+        _ = try e.runText(text.items, c[1]);
+        const each = arena.queryCapacity() / n;
+        if (each < 2000) continue;
+        std.debug.print("{s} on {s}: {d} bytes for each element\n", .{ c[0], c[1], each });
+        return error.TooMuchMemory;
+    }
+}
+
+test "a message quotes one line of the document, 60 characters at most" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long = "\"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\"";
+    for ([_][]const u8{ "{:a " ++ long ++ "}", "{:a [1\n 2]}", "{:a [1\r\n 2]}" }) |doc| {
+        var e: Engine = .{ .a = a };
+        try testing.expectError(error.Fail, e.runText("(update-in [:a] inc)", doc));
+        try testing.expect(std.mem.findAny(u8, e.msg, "\r\n") == null);
+        try testing.expect(try std.unicode.utf8CountCodepoints(e.msg) < 100);
+    }
+}
+
+test "conj takes for the same member what the reader takes for a duplicate" {
+    const pool = [_][]const u8{
+        "1",    "+1",                  "-1",                   "1N",                 "0x1",                  "01",       "2r1",       "2/2",     "1.0",       "1.00",  "1e0",    "10e-1",  "1M",     "1.0M",
+        "0",    "-0",                  "0.0",                  "-0.0",               "0N",                   "1/2",      "2/4",       "-1/2",    "-2/4",      "##Inf", "1e999",  "##-Inf", "-1e999", "36rZZ",
+        "1295", "9223372036854775808", "9223372036854775808N", "0x8000000000000000", "+9223372036854775808", "\"a\"",    "\"\\141\"", "\"\\t\"", "\"\t\"",    "\\a",   "\\o141", "\\tab",  "nil",    "true",
+        ":a",   "a",                   "[1]",                  "(1)",                "[+1]",                 "#{1}",     "#{0x1}",    "{1 2}",   "{+1 2}",    "#a 1",  "#b 1",   "#a 0x1", "[]",     "()",
+        "{}",   "#{}",                 ":a/b",                 "a/b",                "#:a{:b 1}",            "{:a/b 1}", "^:m a",     "'a",      "(quote a)",
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bad: usize = 0;
+    var dups: usize = 0;
+    for (pool) |x| for (pool) |y| {
+        _ = arena.reset(.retain_capacity);
+        const pair = try std.fmt.allocPrint(a, "#{{{s} {s}}}", .{ x, y });
+        const why = doc_mod.describe(a, pair, false) orelse continue;
+        if (std.mem.find(u8, why, "Duplicate") == null) continue;
+        dups += 1;
+        const set = try std.fmt.allocPrint(a, "#{{{s}}}", .{x});
+        var e: Engine = .{ .a = a };
+        const got = e.runText(try std.fmt.allocPrint(a, "(conj {s})", .{y}), set) catch |err| if (err == error.Fail) e.msg else return err;
+        if (std.mem.eql(u8, got, set)) continue;
+        bad += 1;
+        std.debug.print("conj {s} on {s}: {s}\n", .{ y, set, got });
+    };
+    try testing.expect(dups > pool.len);
+    try testing.expectEqual(0, bad);
+}
+
+test "a first form is kept apart from a discarded one before it" {
+    try table(&.{
+        .{ .p = "(assoc-in [] 1)", .i = "#_x", .w = "#_x 1\n" },
+        .{ .p = "(assoc-in [:a] 1)", .i = "#_x\n", .w = "#_x\n{:a 1}\n" },
+        .{ .p = "(assoc-in [:a] 1)", .i = "#_[x] ; c", .w = "#_[x] ; c\n{:a 1}\n" },
+    });
 }
 
 const Path = struct { text: []const u8, index: bool };

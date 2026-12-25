@@ -73,7 +73,7 @@ pub const Simulation = struct {
     curled: bool = false,
 
     /// The text after e; null when e does not apply (the tool reports that itself).
-    fn apply(s: *Simulation, text: ?[]const u8, e: Edit) Allocator.Error!?[]const u8 {
+    pub fn apply(s: *Simulation, text: ?[]const u8, e: Edit) Allocator.Error!?[]const u8 {
         if (e.old.len == 0) return if (text == null or isBlank(text.?)) e.new else null;
         const t = text orelse return null;
         var new = e.new;
@@ -119,13 +119,13 @@ pub const Matches = struct {
     /// Neither rule applies: a plain search does.
     plain: bool,
 
-    fn of(text: []const u8, old: []const u8, quotes: bool) Matches {
+    pub fn of(text: []const u8, old: []const u8, quotes: bool) Matches {
         const cr = mem.findScalar(u8, text, '\r') != null or mem.findScalar(u8, old, '\r') != null;
         return .{ .text = text, .old = old, .quotes = quotes, .plain = !quotes and !cr };
     }
 
     /// The first one at or after from. O(text * old) at worst.
-    fn next(m: Matches, from: usize) ?Span {
+    pub fn next(m: Matches, from: usize) ?Span {
         if (m.plain) {
             const at = mem.findPos(u8, m.text, from, m.old) orelse return null;
             return .{ .from = at, .to = at + m.old.len };
