@@ -38,7 +38,7 @@ fn str(v: std.json.Value, key: []const u8) ?[]const u8 {
 }
 
 /// One replacement a call asks for.
-const Edit = struct {
+pub const Edit = struct {
     old: []const u8,
     new: []const u8,
     all: bool,
@@ -64,7 +64,7 @@ const Edit = struct {
 ///   - when new_string is empty and old_string stands before a line end
 ///     somewhere, that line end is part of what is replaced;
 ///   - an empty old_string writes a file that is missing, empty or blank.
-const Simulation = struct {
+pub const Simulation = struct {
     a: Allocator,
     /// Write the quotes of new_string curly where the tool does. Another version
     /// may not, so both texts are judged.
@@ -112,7 +112,7 @@ const Span = struct { from: usize, to: usize };
 
 /// The places where old stands in text. CRLF is LF there, and with quotes a curly
 /// quote is a straight one.
-const Matches = struct {
+pub const Matches = struct {
     text: []const u8,
     old: []const u8,
     quotes: bool,
@@ -190,7 +190,7 @@ fn isBlank(text: []const u8) bool {
 
 /// Why a call that turns before (null: no file) into after is denied; null when
 /// it is allowed.
-fn verdict(a: Allocator, tool: []const u8, path: []const u8, before: ?[]const u8, after: []const u8) Allocator.Error!?[]const u8 {
+pub fn verdict(a: Allocator, tool: []const u8, path: []const u8, before: ?[]const u8, after: []const u8) Allocator.Error!?[]const u8 {
     if (before) |old| if (doc_mod.sameTokens(a, old, after)) return null;
     if (doc_mod.describe(a, after, true)) |why| {
         return try std.fmt.allocPrint(a, "This {s} would leave {s} unreadable as EDN ({s}).\n{s}", .{ tool, path, why, guide });
