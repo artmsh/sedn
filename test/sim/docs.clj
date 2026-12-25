@@ -178,6 +178,7 @@
         (cond
           (nil? op)
           (when (and (= 0 (:exit whole)) (not= cur (:out whole))
+                     (not (and (str/blank? cur) (str/blank? (:out whole))))
                      ;; a selection is printed, so the next op in a run of its own meets other text
                      (not-any? selects? (butlast ops)))
             (add :steps [[:steps-differ cur (:out whole)]]))

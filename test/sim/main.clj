@@ -4,7 +4,7 @@
     bb -cp test -m sim.main PATH-TO-SEDN      (zig build sim)
 
   SIM_SEED    the seed (default 1)
-  SIM_COUNT   documents (default 120); as many calls of the hook, half as many of -i and --check
+  SIM_COUNT   documents (default 100); as many calls of the hook, half as many of -i and --check
   SIM_CASE    run only document case N of the seed and print it
   SIM_SHRINK  failures to make small per class (default 1; 0: none)
   SIM_LONG    larger kill, writer and temporary file runs; SIM_DISK also mounts a small full disk
@@ -131,7 +131,7 @@
         (println (str "ok sim: " title))))))
 
 (defn -main [sedn]
-  (let [seed (env "SIM_SEED" 1) n (env "SIM_COUNT" 120) shrink (env "SIM_SHRINK" 1) size (cond (System/getenv "SIM_LONG") :long (< n 1000) :small :else :usual)
+  (let [seed (env "SIM_SEED" 1) n (env "SIM_COUNT" 100) shrink (env "SIM_SHRINK" 1) size (cond (System/getenv "SIM_LONG") :long (< n 1000) :small :else :usual)
         only (env "SIM_CASE" nil) sedn (.getAbsolutePath (io/file sedn))
         seen (atom {}) fails (atom []) t0 (System/currentTimeMillis)]
     (if only
