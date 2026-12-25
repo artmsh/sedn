@@ -1,0 +1,184 @@
+#!/bin/sh
+# The merge gate: main moves only to a commit whose tools/gate.sh passes (lint, static checks, tests).
+#   hooks/gate-main [COMMIT]   test COMMIT, HEAD by default, before merging it; the merge is then immediate
+#   hooks/gate-main --move     decide a move, given reference-transaction's "prepared" lines on stdin
+#
+# The commit is tested in a clone of its own with an empty HOME and a bare environment, never in a checkout.
+# main's tools/gate.sh judges it, and the commit's own as well when that differs, so a branch cannot get in
+# by dropping a check. A check that no longer fits the tree is therefore retired in two merges: first made
+# to pass, then removed.
+#
+# State, <git dir>/gate: passed/KEY, one file for each tree, gate script and set of tool versions that
+# passed; the last 20 logs; seconds, how long the last pass took. A pass with skipped checks lets main
+# move and is not recorded, so they are tried again.
+#
+# git holds main's lock while the hook runs. A move of an untested commit is tested on the spot for at
+# most 60 s; when the last pass took longer than that, the hook only looks for a recorded one. A run by
+# hand may take 900 s. SEDN_GATE_TIMEOUT sets either.
+set -u
+PATH=/opt/homebrew/bin:/usr/local/bin:$PATH:/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+say() { echo "gate: $*" >&2; }
+refuse() { say "REFUSED: $*"; exit 1; }
+main=refs/heads/main
+common=$(git rev-parse --path-format=absolute --git-common-dir) || refuse "not in a git repository"
+state=$common/gate
+
+# may_delete OLD: git pack-refs and gc write main into packed-refs and then delete its loose file, which
+# arrives here as a deletion. Only there do both files hold the value being deleted.
+may_delete() {
+  case $1 in *[!0]*) ;; *) return 1 ;; esac
+  [ "$(cat "$common/$main" 2>/dev/null)" = "$1" ] && grep -qx "$1 $main" "$common/packed-refs" 2>/dev/null
+}
+
+moving=
+if [ "${1:-}" = --move ]; then
+  new=
+  while read -r from to ref; do
+    case $ref in
+      "$main") ;;
+      refs/heads/[Mm][Aa][Ii][Nn]) refuse "on a disk that ignores case $ref is main's file" ;;
+      *) continue ;;
+    esac
+    case $to in
+      ref:*) refuse "main would become another name for ${to#ref:}, whose moves are not checked" ;;
+      *[!0]*) new=$to ;;
+      *)
+        may_delete "$from" && continue
+        # git branch -M shows the hook this deletion only, and writes main afterwards without asking.
+        say "main is not deleted, or replaced by renaming a branch: what comes back under the name is not checked"
+        renamed=$common/logs/refs/.tmp-renamed-log
+        if [ -e "$renamed" ]; then
+          say "git has already deleted the branch it was renaming. This puts it back as NAME:"
+          say "  git branch NAME $(tail -n 1 "$renamed" | cut -d' ' -f2) && rm '$renamed'"
+        fi
+        refuse "main stays; merge the branch instead"
+        ;;
+    esac
+  done
+  [ -n "$new" ] || exit 0
+  # git gives zeros as the old value of an unconditional update, so the present one is read here.
+  old=$(git rev-parse -q --verify "$main^{commit}") || old=
+  if [ -n "$old" ]; then
+    [ "$old" != "$new" ] || exit 0
+    if git merge-base --is-ancestor "$new" "$old"; then
+      say "main goes back to its ancestor $(git rev-parse --short "$new"), not tested"
+      exit 0
+    fi
+  fi
+  moving=1
+  set -- "$new"
+fi
+
+commit=$(git rev-parse -q --verify "${1:-HEAD}^{commit}") || refuse "${1:-HEAD} is not a commit"
+tree=$(git rev-parse "$commit^{tree}") || refuse "$commit has no tree"
+short=$(git rev-parse --short "$commit")
+
+# denied WHY: refuse $commit, and say how to get back to where the command started.
+denied() {
+  if [ -n "$moving" ]; then
+    dir=$(git rev-parse --absolute-git-dir)
+    say "main stays at $(git rev-parse --short "${old:-HEAD}" 2>/dev/null)"
+    if [ -e "$dir/MERGE_HEAD" ] || { git rev-parse -q --verify "$commit^2" >/dev/null && env | grep -q '^GITHEAD_'; }; then
+      say "put the files back with: git merge --abort"
+    elif [ -d "$dir/rebase-merge" ] || [ -d "$dir/rebase-apply" ]; then
+      say "put the files back with: git rebase --abort"
+    elif [ -n "$old" ] && git diff-index --cached --quiet "$commit" -- 2>/dev/null; then
+      say "after a commit, your changes are still staged. After a fast-forward, pull or reset the checkout"
+      say "already has the refused files; put them back with: git read-tree -m -u $short HEAD"
+    fi
+  fi
+  refuse "$short: $1"
+}
+
+mkdir -p "$state/passed" || denied "cannot write $state"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sedn-gate.XXXXXX") && tmp=$(cd "$tmp" && pwd -P) || denied "no temporary directory"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+
+# Nothing of the caller's environment reaches the checks, git's own variables for a hook included. The
+# compiler's global cache is the real one: it holds the fetched dependencies.
+clean() {
+  env -i PATH="$PATH" HOME="$tmp/home" TMPDIR="$tmp/tmp" LANG=en_US.UTF-8 USER="$(id -un)" \
+    ${DEVELOPER_DIR:+"DEVELOPER_DIR=$DEVELOPER_DIR"} ${SDKROOT:+"SDKROOT=$SDKROOT"} \
+    ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig}" \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 "$@"
+}
+
+# perl -e "$limited" SECONDS LOCK RECORD COMMAND...: one run at a time, in a process group of its own that
+# ends as a whole. Exit 0 also when RECORD appeared while waiting, 124: out of time, 125: LOCK not free.
+# shellcheck disable=SC2016 # perl's variables
+limited='
+  use Fcntl ":flock";
+  my ($limit, $lock, $record) = splice @ARGV, 0, 3;
+  my $end = time + $limit;
+  open my $l, ">>", $lock or die "$lock: $!\n";
+  until (flock $l, LOCK_EX | LOCK_NB) { exit 125 if time >= $end; select undef, undef, undef, 0.2 }
+  exit 0 if -e $record;
+  my $pid = fork; die "fork: $!\n" unless defined $pid;
+  if (!$pid) { setpgrp 0, 0; exec @ARGV or die "$ARGV[0]: $!\n" }
+  setpgrp $pid, $pid;
+  my $stop = sub {
+    kill "TERM", -$pid;
+    for (1 .. 30) { last if waitpid($pid, 1) == $pid; select undef, undef, undef, 0.1 }
+    kill "KILL", -$pid; exit $_[0] };
+  $SIG{ALRM} = sub { $stop->(124) }; $SIG{$_} = sub { $stop->(130) } for qw(INT TERM HUP);
+  my $left = $end - time; alarm($left > 0 ? $left : 1);
+  waitpid $pid, 0; my $status = $?;
+  alarm 0; kill "KILL", -$pid;
+  exit($status & 127 ? 128 + ($status & 127) : $status >> 8)'
+
+limit=${SEDN_GATE_TIMEOUT:-$([ -n "$moving" ] && echo 60 || echo 900)}
+case $limit in ''|*[!0-9]*) denied "SEDN_GATE_TIMEOUT is not a number of seconds: $limit" ;; esac
+
+# passes GATE: $commit passes this version of tools/gate.sh, a blob; tested now when there is no record.
+passes() {
+  work=$tmp/$1
+  mkdir -p "$work" "$tmp/home" "$tmp/tmp" && git cat-file blob "$1" >"$work/gate.sh" || denied "cannot read tools/gate.sh"
+  versions=$(clean bash "$work/gate.sh" --versions 2>&1) || denied "$versions"
+  key=$(printf '%s\n' "$tree" "$1" "$versions" | shasum | cut -d' ' -f1)
+  if [ -e "$state/passed/$key" ]; then
+    say "$short: these files passed before: $(cat "$state/passed/$key")"
+    return 0
+  fi
+  if [ -n "$moving" ] && [ "$(cat "$state/seconds" 2>/dev/null || echo 0)" -gt "$limit" ]; then
+    denied "not tested yet, and the checks take longer than main can stay locked. Run hooks/gate-main $short, then try again"
+  fi
+  { clean git clone -q --shared --no-checkout --template= "$common" "$work/src" &&
+    clean git -C "$work/src" remote remove origin &&
+    clean git -C "$work/src" -c advice.detachedHead=false checkout -q --detach "$commit"; } >&2 </dev/null ||
+    denied "cannot export it"
+  log=$state/$short-$(printf %.7s "$1").log
+  say "$short: running tools/gate.sh, at most $limit s, log $log"
+  start=$(date +%s)
+  # The definition of clean cannot cross into perl, so perl runs inside it.
+  (cd "$work/src" && clean /usr/bin/perl -e "$limited" "$limit" "$state/lock" "$state/passed/$key" \
+    bash "$work/gate.sh") >"$log" 2>&1 </dev/null
+  rc=$?
+  took=$(($(date +%s) - start))
+  # shellcheck disable=SC2012 # the names are hashes
+  ls -t "$state"/*.log | tail -n +21 | while read -r f; do rm -f "$f"; done
+  if [ $rc != 0 ]; then
+    { echo "---"; if grep -q '^FAILED' "$log"; then sed -n '/^-- summary/,$p' "$log"; else tail -n 30 "$log"; fi | head -n 80; echo "---"; } >&2
+    case $rc in
+      124) denied "the checks ran out of time ($limit s). Run hooks/gate-main $short, then try again; log $log" ;;
+      125) denied "another run of the gate held $state/lock for $limit s; try again" ;;
+      *) denied "$(sed -n 's/^FAILED/failed:/p' "$log" | tr '\n' ' ')(exit $rc), log $log" ;;
+    esac
+  fi
+  grep -E '^(PASSED|SKIPPED|NOT RUN)' "$log" >&2
+  if grep -q '^SKIPPED' "$log"; then
+    say "$short: passed in $took s with skipped checks, so the pass is not recorded"
+  else
+    [ -e "$state/passed/$key" ] || echo "$took" >"$state/seconds"
+    echo "$short on $(date '+%F %T'), $took s" >"$tmp/pass" && mv "$tmp/pass" "$state/passed/$key"
+    say "$short: passed in $took s"
+  fi
+}
+
+own=$(git rev-parse -q --verify "$commit:tools/gate.sh") || denied "it has no tools/gate.sh to be tested with"
+present=$(git rev-parse -q --verify "$main:tools/gate.sh") || present=$own
+passes "$present"
+if [ "$own" != "$present" ]; then
+  say "$short changes tools/gate.sh: main's version passed it, now its own"
+  passes "$own"
+fi
