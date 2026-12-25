@@ -4,7 +4,7 @@ What a tester can pass or fail, one behaviour a row, in the order of [features.m
 
 **Risk** is the harm of a defect: high loses or corrupts data, lets the hook pass a bad edit, or crashes. **Layer** is the cheapest one that can fail: `unit` is `src/engine_test.zig` or a table there, `property` a property test, `e2e` is `test/e2e.sh` or another test of the built binary, `by hand` is not automated.
 
-**Covered by** names tests by their exact title, u`title` for a `test` in `src/*.zig` and e`title` for a check in `test/e2e.sh`, so a rename can be found by searching for it. `part:` says what the named tests leave out; `none` means no test would fail. The column shows `main` at `fca26b0`.
+**Covered by** names tests by their exact title, u`title` for a `test` in `src/*.zig` and e`title` for a check in `test/*.sh`, so a rename can be found by searching for it. `part:` says what the named tests leave out; `none` means no test would fail. The column shows `main` at `fca26b0`.
 
 Letters and numbers of an ID have no meaning and are never used again; IDs that are gone are listed at the end.
 
@@ -151,7 +151,7 @@ Letters and numbers of an ID have no meaning and are never used again; IDs that 
 | C-55 | documents of 1 MiB - 1, 1 MiB and 1 MiB + 1: the same edit, get-in and a no-op, with strings, comments, escapes and multi-byte characters across block edges; -i over several such files | the same result as on one thread; every other byte unchanged | high | property | part: one 2 MB file, not at the threshold. e`big: read the far end`, e`big: an edit changes its two lines and nothing else` |
 | C-56 | documents over 1 MiB of one kind: one string, one comment, only whitespace, one flat vector | right result or exit 2; no crash or hang | high | e2e | none |
 | C-57 | documents over 1 MiB with an unclosed string, stray closer or bad token near the start, in the middle, at the end | exit 2 with the LINE:COL that --check gives; file untouched | high | e2e | none |
-| E-59 | a document nested 100,000 deep: a shallow edit; a lens write into a set beside a member 512 / 513 deep; a path of 512 / 513 segments, nested lenses counted | the result; exit 2 with a message past 512; never a crash | high | e2e | none |
+| E-59 | a document nested 100,000 deep: a shallow edit; a lens write into a set that is 512 / 513 deep with its members; a path of 512 / 513 segments, nested lenses counted | the result; exit 2 with a message past 512; never a crash | high | e2e | none |
 | E-60 | into, merge and conj of 20,000 elements onto one collection | memory in proportion to the size, and no more than one hash of the keys per op | med | e2e | none |
 | C-59 | a file larger than 2 GiB (sparse) | exit 2, the message says that it is too large | low | by hand | none |
 | C-54 | timing: a 12 KB edit against an empty C program, get-in and -i at the end of a 61 MB file, the hook on 60 MB | near the figures of the guide's table; the hook within the 5 s of its settings entry | med | by hand | none |

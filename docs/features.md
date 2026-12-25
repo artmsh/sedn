@@ -123,7 +123,7 @@ Seen in the code of `fca26b0`. None of it is a requirement.
 - A program may hold Clojure-only syntax, so `-i` can write a file that `--check` rejects. `'x` and `(symbol "x")` are taken literally as keys, which twice broke a `bb.edn` (sessions 12-15 and 12-23). Whether to refuse such syntax is open with the owner (dk 2195).
 - A path that selects nothing with `*` or a map is no change and no message; under a missing key the map is a new key. A path uses the first of duplicate keys (dk 2195).
 - Validity is clz-reader's: `{test:jvm 1}` and names with letters outside ASCII are rejected although Clojure reads them, and a few duplicates such as `1` beside `1N` are not found (session 12-25; dk 2195).
-- `--check` and the hook stop at 512 levels of nesting, and so does a path; a lens write into a set beside a deeper member is refused (dk 2195).
+- `--check` and the hook stop at 512 levels of nesting, and so does a path; a lens write into a set deeper than that is refused (dk 2195).
 - `-i` replaces the file, so hard links part, extended attributes go, and a read-only file is replaced if its directory is writable. Two runs at once can lose an edit, since there is no lock. A run that is killed can leave a temporary file (dk 2195).
 - A byte order mark is a syntax error, and the column in a message counts bytes (dk 2195).
 
