@@ -72,6 +72,16 @@ pub fn build(b: *std.Build) void {
         e2e.addFileArg(exe.getEmittedBin());
         test_step.dependOn(&e2e.step);
     }
+
+    // Random documents, programs, files and hook calls beside a model of docs/GUIDE.md, in
+    // babashka. SIM_SEED, SIM_COUNT and the rest are described in test/sim/main.clj.
+    const sim = b.addSystemCommand(&.{ "bb", "-cp" });
+    sim.addDirectoryArg(b.path("test"));
+    sim.addArgs(&.{ "-m", "sim.main" });
+    sim.addFileArg(exe.getEmittedBin());
+    sim.has_side_effects = true;
+    sim.stdio = .inherit;
+    b.step("sim", "Simulate random edits against a model of the guide (needs bb)").dependOn(&sim.step);
 }
 
 /// The files directly in test/, sorted. zig keeps the outcome of this file until a name in test/ changes.
