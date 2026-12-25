@@ -23,13 +23,14 @@ export LC_ALL=C NO_COLOR=1
 
 versions() {
   local missing=0 tool
-  for tool in git zig shellcheck jq nm perl awk; do
+  for tool in git zig shellcheck jq bb nm perl awk; do
     command -v "$tool" >/dev/null || { echo "missing tool: $tool"; missing=1; }
   done
   [ $missing = 0 ] || return 1
   echo "zig $(zig version)"
   shellcheck --version | sed -n 's/^version: /shellcheck /p'
   jq --version
+  bb --version
   git --version
   echo "bash $BASH_VERSION"
   uname -mrs

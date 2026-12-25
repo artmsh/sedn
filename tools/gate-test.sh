@@ -344,7 +344,7 @@ EOF
   printf 'Build Summary: 5/5 steps succeeded; 2/3 tests passed (1 skipped)\n' >summary-test; checks "a skipped test is reported" 0 "SKIPPED zig: 1 in zig build test"
   rm tools/gate-test.sh; checks "the gate's own test cannot be dropped" 1 "tools/gate-test.sh is missing"
   mkdir "$w/few"; for t in git zig jq nm perl awk bash sed uname; do ln -s "$(PATH=$bin:$PATH command -v $t)" "$w/few/$t"; done
-  PATH=$w/few "$BASH" tools/gate.sh >"$w/said" 2>&1; eq "checks: a missing tool refuses" 1 $?; said "and is named" "missing tool: shellcheck"
+  PATH=$w/few "$BASH" tools/gate.sh >"$w/said" 2>&1; eq "checks: a missing tool refuses" 1 $?; said "and is named" "missing tool: shellcheck"; said "as is each other one" "missing tool: bb"
 }
 
 for p in installed free_moves judges the_run check_mode deleted_state relative check_script; do part "$p"; done

@@ -1695,6 +1695,20 @@ test "E-65: identity through any lens leaves every byte" {
     }
 }
 
+test "scenario states no other case reaches: E-7, E-29, E-41, E-51, E-71" {
+    try table(&.{
+        .{ .p = "(assoc-in [{:id 1} :on] true)", .i = "{:h 1 {:id 1} {}}", .w = "{:h 1 {:id 1} {:on true}}" },
+        .{ .p = "(dissoc 0)", .i = "[1 2]", .w = "[2]" },
+        .{ .p = "(dissoc 5)", .i = "[1 2]", .w = "[1 2]" },
+        .{ .p = "(assoc 3 :x)", .i = "[0 1]" },
+        .{ .p = "(dissoc-in [:b])", .i = "{:a 1\n :b ;; why\n    2\n :c 3}", .w = "{:a 1\n :c 3}" },
+        .{ .p = "(dissoc-in [nil])", .i = "#:db{_/nil 1 nil 2}", .w = "#:db{_/nil 1}" },
+        .{ .p = "(dissoc-in [:o/y])", .i = "#:db{:o/y 1 :y 2}", .w = "#:db{:y 2}" },
+        .{ .p = "(view (select-entries (:a)))", .i = "{:a 1 :b 2}", .w = "[:a 1]\n" },
+        .{ .p = "(view (select-entries #{:b}))", .i = "{:a 1 :b 2}", .w = "[:b 2]\n" },
+    });
+}
+
 const Path = struct { text: []const u8, index: bool };
 
 /// Every path of f that a program can spell: map keys that are plain atoms and
