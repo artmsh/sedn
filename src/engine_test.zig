@@ -1133,6 +1133,28 @@ test "a number that runs on over a # and a character over a ^ are refused" {
     try fails("(count)", "[0 \\a^b 3]", "takes \\a^b apart");
 }
 
+test "a delete of several entries takes its line end from what is left" {
+    // Entry 3 goes too: its CR LF is not a line around the closer.
+    try table(&.{
+        .{ .p = "(delete (+> (xth 2) (xth 1) (xth 0)))", .i = "[1\n ;; c2\n 2\r\n 3]", .w = "[\n ;; c2\n]" },
+        .{ .p = "(dissoc-in [2]) (dissoc-in [1]) (dissoc-in [0])", .i = "[1\n ;; c2\n 2\r\n 3]", .w = "[\n ;; c2\n]" },
+        .{ .p = "(delete (+> [:b] [:c]))", .i = "{:a 1\r\n ;; b\r\n :b 2\n :c 3}", .w = "{:a 1\r\n ;; b\r\n}" },
+        .{ .p = "(dissoc-in [:c]) (dissoc-in [:b])", .i = "{:a 1\r\n ;; b\r\n :b 2\n :c 3}", .w = "{:a 1\r\n ;; b\r\n}" },
+    });
+}
+
+test "an added entry leaves the text before a comma that ends the last one" {
+    try table(&.{
+        .{ .p = "(conj 2)", .i = "[1 1 1 ,\n ]", .w = "[1 1 1 , 2\n ]" },
+        .{ .p = "(conj 3)", .i = "[1 , 2 ,\n]", .w = "[1 , 2 , 3\n]" },
+        .{ .p = "(conj 3)", .i = "[1,2,\n]", .w = "[1,2,3\n]" },
+        .{ .p = "(conj 3)", .i = "[1, 2, \n]", .w = "[1, 2, 3\n]" },
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a 1 :b 2\t,\r\n }", .w = "{:a 1 :b 2\t, :c 3\r\n }" },
+        .{ .p = "(conj 3 4)", .i = "[1 2 ,\n\n]", .w = "[1 2 , 3 , 4\n\n]" },
+        .{ .p = "(conj 3)", .i = "[1, 2 ,\n]", .w = "[1, 2 , 3\n]" },
+    });
+}
+
 test "a refusal of atoms that touch names them" {
     try fails("(dissoc-in [1])", "[1 :http://x.y/z 2]", ":http://x.y/z");
     try fails("(conj 1)", "[\\a;why\n]", "\\a;why");
