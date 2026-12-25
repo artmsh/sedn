@@ -48,7 +48,7 @@ report() {
   echo "-- summary"
   red=0
   for name in "${jobs_started[@]}"; do
-    what=$(paste -sd, - <"$tmp/$name.detail" 2>/dev/null | sed 's/,\([^ ]\)/, \1/g')
+    what=$(cat "$tmp/$name.detail" 2>/dev/null | paste -sd, - | sed 's/,\([^ ]\)/, \1/g')
     case $(cat "$tmp/$name.rc" 2>/dev/null) in
       0) echo "PASSED $name: $what"; continue ;;
       '') what="did not finish" ;;

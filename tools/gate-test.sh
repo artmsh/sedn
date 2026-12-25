@@ -8,6 +8,8 @@ all=$(mktemp -d "${TMPDIR:-/tmp}/sedn-gate-test.XXXXXX") && all=$(cd "$all" && p
 trap 'rm -rf "$all"' EXIT
 for v in $(git rev-parse --local-env-vars) SEDN_GATE_TIMEOUT; do unset "$v"; done
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_EDITOR=true
+# install-release reports a failed build with a desktop notification; not from here.
+mkdir "$all/bin"; printf '#!/bin/sh\n' >"$all/bin/osascript"; chmod +x "$all/bin/osascript"; PATH=$all/bin:$PATH
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
 # part FUNCTION: in the background, with a folder ($w), a HOME and a count of failures of its own.
 parts=()
@@ -117,6 +119,7 @@ settled() { # WANT: wait for that many installer starts, then a little longer fo
   local i=0
   while [ "$(grep -c . "$w/installs")" -lt "$1" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
   sleep 0.5
+  while [ -d "$HOME/.local/state/fx/lock" ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i + 1)); done
   grep -c . "$w/installs"
 }
 
