@@ -189,8 +189,10 @@ fn openBracket(arena: Allocator, src: []const u8) ?struct { text: []const u8, li
 /// whitespace and comments between them. Holds for texts the lexer rejects parts
 /// of as well: those parts are compared as tokens, and where whitespace beside a
 /// token could make another token of it, both must have it or neither. O(a + b).
-pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
-    if (std.mem.eql(u8, a, b)) return true;
+pub fn sameTokens(arena: Allocator, x: []const u8, y: []const u8) bool {
+    if (std.mem.eql(u8, x, y)) return true;
+    const a = closed(arena, x) catch return false;
+    const b = closed(arena, y) catch return false;
     // It is an error only where a file begins.
     if (std.mem.startsWith(u8, a, BOM) != std.mem.startsWith(u8, b, BOM)) return false;
     const ta = reader.tape.Tape.build(arena, a) catch return false;
@@ -202,6 +204,23 @@ pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
         if ((ta.starts[i] == ta.ends[i - 1]) != (tb.starts[i] == tb.ends[i - 1])) return false;
     }
     return true;
+}
+
+/// text with each ## moved up to its name: ## Inf and ##Inf are one form, but two
+/// tokens and one. O(text), and text itself when there is nothing to move.
+fn closed(arena: Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.find(u8, text, "##") == null) return text;
+    const t = try reader.tape.Tape.build(arena, text);
+    var out: std.ArrayList(u8) = .empty;
+    var done: usize = 0;
+    for (t.tags, 0..) |tag, i| {
+        if (tag != .float or !std.mem.eql(u8, text[t.starts[i]..t.ends[i]], "##") or t.tags[i + 1] != .symbol) continue;
+        try out.appendSlice(arena, text[done..t.ends[i]]);
+        done = t.starts[i + 1];
+    }
+    if (done == 0) return text;
+    try out.appendSlice(arena, text[done..]);
+    return out.items;
 }
 
 /// Whether `next` right after `tag` can read otherwise than with a space between

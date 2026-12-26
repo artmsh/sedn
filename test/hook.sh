@@ -145,12 +145,12 @@ call "a Write that changes nothing in such a file" allow '[\\a;d\n 1]\n' Write '
 call "a comment after a character and a blank may change" allow '[\\; ;d\n 1]\n' Edit '{"old_string":";d","new_string":";e"}'
 
 # --- a prefix reads the same with and without a blank after it, and so does what a character ends
-for pair in '[k \\{]|[k\\{]' '[1 \\b :a \\c nil \\d]|[1\\b :a\\c nil\\d]' '#t \\a|#t\\a' '#_ foo 1|#_foo 1' '[#_ :a]|[#_:a]' '^ :a {}|^:a {}' '#_ #_ 1 2|#_#_ 1 2' '#_ ^ :a b 1|#_^:a b 1' '#_ ;c\n1 2|#_1 2' '[1 #_a]|[1#_a]' '[1 #{2}]|[1#{2}]' '[1 ##Inf]|[1##Inf]' '[a ^:b c]|[a^:b c]' '[é {:ü 1}]|[é{:ü 1}]'; do
+for pair in '[k \\{]|[k\\{]' '[1 \\b :a \\c nil \\d]|[1\\b :a\\c nil\\d]' '#t \\a|#t\\a' '#_ foo 1|#_foo 1' '[#_ :a]|[#_:a]' '^ :a {}|^:a {}' '#_ #_ 1 2|#_#_ 1 2' '#_ ^ :a b 1|#_^:a b 1' '#_ ;c\n1 2|#_1 2' '[1 #_a]|[1#_a]' '[1 #{2}]|[1#{2}]' '[1 ##Inf]|[1##Inf]' '[a ^:b c]|[a^:b c]' '[é {:ü 1}]|[é{:ü 1}]' '[## Inf]|[##Inf]' '{:a ##  -Inf 1 2}|{:a ##-Inf 1 2}'; do
   a=${pair%|*} b=${pair#*|}
   call "$a to $b" allow "$a" Write "$(printf '%b' "$b" | jq -Rs '{content:.}')"
   call "$b to $a" allow "$b" Write "$(printf '%b' "$a" | jq -Rs '{content:.}')"
 done
-for pair in "' x|'x" '[a @b]|[a@b]' "[1 'b]|[1'b]" '[## Inf]|[##Inf]' '#a b|# a b'; do
+for pair in "' x|'x" '[a @b]|[a@b]' "[1 'b]|[1'b]" '[## Inf]|[##NaN]' '#a b|# a b'; do
   call "${pair%|*} to ${pair#*|}" deny "${pair%|*}" Write "$(jq -cn --arg c "${pair#*|}" '{content:$c}')"
 done
 

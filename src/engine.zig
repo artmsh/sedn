@@ -648,6 +648,8 @@ pub const Engine = struct {
     sets: ?*std.ArrayList(*Coll) = null,
     /// Tells ##NaN occurrences apart: each equals nothing.
     nans: u64 = 0,
+    /// The key being made is that of a member of a set (valueKey).
+    hashed: bool = false,
     /// Under a lens op: the maps whose keys it wrote, checked after.
     maps: ?*std.ArrayList(*Coll) = null,
     /// How many writes there were: what tells a walk that changed nothing.
@@ -748,7 +750,7 @@ pub const Engine = struct {
     /// The token after the form at token i, a child of a collection the op reads.
     /// Fails when EDN divides an atom of it otherwise, for then this collection has
     /// other children than the ones seen here. O(tokens outside its brackets).
-    fn childEnd(self: *Engine, d: *const Doc, i: u32) Error!u32 {
+    inline fn childEnd(self: *Engine, d: *const Doc, i: u32) Error!u32 {
         // Nearly every child is a bare collection or one token.
         switch (d.tags[i]) {
             .lparen, .lbracket, .lbrace, .hash_set, .hash_fn => return d.pairs[i] + 1,
@@ -756,6 +758,11 @@ pub const Engine = struct {
             .symbol, .keyword, .kw_nil, .kw_true, .kw_false, .integer => if (d.ends[i] != d.starts[i + 1]) return i + 1,
             else => {},
         }
+        return self.prefixedEnd(d, i);
+    }
+
+    /// childEnd of a form with prefixes, or of an atom that touches the next token.
+    noinline fn prefixedEnd(self: *Engine, d: *const Doc, i: u32) Error!u32 {
         const end = try d.skip(i, 1);
         var k = i;
         while (k < end) switch (d.tags[k]) {
@@ -1371,7 +1378,7 @@ pub const Engine = struct {
             const it = &c.items.items[idx];
             const written = it.written;
             it.written = false;
-            const key = (try self.valueKey(it.form, 0)) orelse {
+            const key = (try self.valueKey(it.form, .set)) orelse {
                 if (written) return self.tooDeep(it.form);
                 continue;
             };
@@ -1402,7 +1409,7 @@ pub const Engine = struct {
             const written = it.written;
             it.written = false;
             const f = try self.qualified(c.ns, it.form);
-            const key = (try self.valueKey(f, 0)) orelse {
+            const key = (try self.valueKey(f, .map)) orelse {
                 if (written) return self.tooDeep(f);
                 continue;
             };
@@ -1424,6 +1431,7 @@ pub const Engine = struct {
         const tags = try self.tagsOf(f);
         const under: Under = if (tags.len > 0) .tag else outer;
         const strict = under == .tag;
+        const scaled = strict or (under == .key_under_tag and self.hashed);
         const p = reader.parser;
         const big: []const u8 = if (strict) "n" else "i";
         const read: ?[]const u8 = if (bareToken(f)) |t| switch (t.tag) {
@@ -1440,8 +1448,8 @@ pub const Engine = struct {
                     if (under != .nothing) break :nan "nan";
                     self.nans += 1;
                     break :nan try std.fmt.allocPrint(self.a, "nan{d}", .{self.nans});
-                } else try std.fmt.allocPrint(self.a, "f{d}", .{if (v == 0 and !strict) 0 else v}),
-                .big_decimal => |s| try self.decimalKey(s, strict),
+                } else try std.fmt.allocPrint(self.a, "f{d}", .{if (v == 0 and !scaled) 0 else v}),
+                .big_decimal => |s| try self.decimalKey(s, scaled),
                 .invalid => null,
             },
             .character => if (charIn(t.text)) |ch| try std.fmt.allocPrint(self.a, "c{d}", .{ch}) else null,
@@ -1474,9 +1482,12 @@ pub const Engine = struct {
     /// atomKey, vectors and lists alike by their elements in order, maps (by
     /// their keys as they read) and sets by their entries in any order. Null
     /// for a form nested deeper than any the reader takes, which equals none
-    /// that it does. O(the form, and a sort per collection).
-    fn valueKey(self: *Engine, f: Form, depth: usize) Error!?[]const u8 {
-        return self.keyOf(f, depth, .nothing);
+    /// that it does. As a member of a set (holder) a form is hashed as well, and a
+    /// tagged one by Java's hashCode, which differs for 1M and 1.0M and for 0.0 and
+    /// -0.0 deep inside it. O(the form, and a sort per collection).
+    fn valueKey(self: *Engine, f: Form, holder: Kind) Error!?[]const u8 {
+        self.hashed = holder == .set;
+        return self.keyOf(f, 0, .nothing);
     }
 
     /// What a form stands under, which decides how Clojure compares it: a tag, or a key or
@@ -1546,7 +1557,7 @@ pub const Engine = struct {
         var found: Found = .{};
         if (self.index) |ix| if (ix.c == c) {
             const nans = self.nans;
-            const k = (try self.valueKey(key, 0)) orelse return self.tooDeep(key);
+            const k = (try self.valueKey(key, c.kind)) orelse return self.tooDeep(key);
             // ##NaN has a new key each time: found by its spelling below.
             if (self.nans == nans) {
                 const hits = ix.items.get(k) orelse return found;
@@ -1569,8 +1580,8 @@ pub const Engine = struct {
             if (class == null) class = classOf(key);
             if (class == .exact or classOf(it.form) != class) continue;
             if (class == .string and mem.findScalar(u8, atomText(key), '\\') == null and mem.findScalar(u8, atomText(it.form), '\\') == null) continue;
-            if (value == null) value = (try self.valueKey(key, 0)) orelse return self.tooDeep(key);
-            const other = (try self.valueKey(it.form, 0)) orelse continue;
+            if (value == null) value = (try self.valueKey(key, c.kind)) orelse return self.tooDeep(key);
+            const other = (try self.valueKey(it.form, c.kind)) orelse continue;
             if (mem.eql(u8, value.?, other)) found.alike = i;
         }
         return found;
@@ -1585,7 +1596,7 @@ pub const Engine = struct {
         for (c.items.items, 0..) |it, i| {
             if (it.discard) continue;
             defer is_key = c.kind != .map or !is_key;
-            if (is_key) if (try self.valueKey(try self.qualified(c.ns, it.form), 0)) |k| try ix.add(self.a, k, i);
+            if (is_key) if (try self.valueKey(try self.qualified(c.ns, it.form), c.kind)) |k| try ix.add(self.a, k, i);
         }
         self.index = ix;
     }
@@ -1595,7 +1606,7 @@ pub const Engine = struct {
         const ix = self.index orelse return;
         if (ix.c != c) return;
         const back: usize = if (c.kind == .map) 2 else 1;
-        if (try self.valueKey(key, 0)) |k| try ix.add(self.a, k, c.items.items.len - back);
+        if (try self.valueKey(key, c.kind)) |k| try ix.add(self.a, k, c.items.items.len - back);
     }
 
     /// Fails for a map with a key and no value.
@@ -2113,7 +2124,8 @@ pub const Engine = struct {
         const keys = try self.a.alloc(SortKey, vi.len / stride);
         for (keys, 0..) |*k, i| {
             const f = c.items.items[vi[i * stride]].form;
-            k.* = .{ .num = Num.of(f), .text = try self.sortText(f), .forms = .{ f, c.items.items[vi[i * stride + stride - 1]].form } };
+            const num = Num.of(f);
+            k.* = .{ .num = num, .text = if (num == null) try self.sortText(f) else "", .forms = .{ f, c.items.items[vi[i * stride + stride - 1]].form } };
         }
         mem.sort(SortKey, keys, {}, sortLess);
         for (keys, 0..) |k, i| {
@@ -2270,7 +2282,7 @@ pub const Engine = struct {
             try self.distinct(x);
             defer is_key = kind != .map or !is_key;
             if ((kind != .map and kind != .set) or !is_key) continue;
-            const key = (try self.valueKey(try self.qualified(ns, x), 0)) orelse return self.tooDeep(x);
+            const key = (try self.valueKey(try self.qualified(ns, x), kind)) orelse return self.tooDeep(x);
             if ((try seen.getOrPut(self.a, key)).found_existing) return self.fail("program: {s} is twice in one {t}", .{ try self.show(x), kind });
         }
     }
