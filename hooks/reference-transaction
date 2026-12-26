@@ -4,8 +4,12 @@
 # run install-release in the background, in its own session: the caller's process group is often
 # killed right after the merge (an agent's tool shell torn down by hc kill), and nohup alone only
 # survives SIGHUP. Config: install.conf next to this file.
-[ "$1" = committed ] || exit 0
+# sedn's addition to the template: before main moves ("prepared"), gate-main decides whether it may, and a
+# failure there leaves the branch where it was. release-install-hook's `ensure --apply` puts the bare
+# template back and so removes the gate (dk 2140): do not run it here.
 here=$(cd "$(dirname "$0")" && pwd)
+[ "$1" != prepared ] || exec "$here/gate-main" --move
+[ "$1" = committed ] || exit 0
 . "$here/install.conf"
 hit=
 while read -r old new ref; do

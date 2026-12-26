@@ -1,0 +1,36 @@
+#!/bin/sh
+# The merge gate's stub. Installed by tools/install-gate.sh as reference-transaction in the repository's own
+# hooks folder: it runs the hooks/ of main, whatever is checked out. install-gate.sh says why.
+case $1 in prepared|committed) ;; *) exit 0 ;; esac
+moves=$(cat)
+case $moves in *refs/heads/[Mm][Aa][Ii][Nn]*) ;; *) exit 0 ;; esac
+hooks=$(git rev-parse --path-format=absolute --git-common-dir)/gate/hooks
+dir=$hooks/installed
+# broken STATE WHY: no hook can be run. A move that is only prepared is refused; one that is done stays.
+broken() {
+  case $1 in
+    prepared) echo "gate: REFUSED: $2. Run tools/install-gate.sh in a checkout that has the gate" >&2 ;;
+    *) echo "gate: main has moved, but its hooks did not run: $2" >&2 ;;
+  esac
+  exit 1
+}
+if tree=$(git rev-parse -q --verify refs/heads/main:hooks); then
+  if [ ! -d "$hooks/$tree" ]; then
+    # A name of its own first, so that nobody runs a half-written copy. The folder is missing when somebody
+    # has deleted <git dir>/gate; that costs the recorded passes and the installer's copy, not the gate.
+    new=$(mkdir -p "$hooks" && mktemp -d "$hooks/new.XXXXXX") && git archive -o "$new/tar" "$tree" && mkdir "$new/files" &&
+      tar -x -C "$new/files" -f "$new/tar" && { mv "$new/files" "$hooks/$tree" || [ -d "$hooks/$tree" ]; } ||
+      broken "$1" "cannot unpack main's hooks into $hooks"
+    rm -rf "$new"
+  fi
+  if [ "$1" = committed ] || grep -q gate-main "$hooks/$tree/reference-transaction" 2>/dev/null; then
+    dir=$hooks/$tree
+  fi
+fi
+if [ "$1" = committed ]; then
+  # Only main's own hooks act on a move that is done.
+  [ "$dir" != "$hooks/installed" ] && [ -x "$dir/reference-transaction" ] || exit 0
+elif [ ! -x "$dir/reference-transaction" ]; then
+  broken "$1" "main's hooks/ has no gate and the copy in $hooks/installed is gone"
+fi
+printf '%s\n' "$moves" | "$dir/reference-transaction" "$1"
