@@ -592,8 +592,6 @@ fn materializedFrom(x: Form, orig: Form) bool {
     };
 }
 
-const blank_chars = " \t\r\n,\x0b\x0c\x1c\x1d\x1e\x1f";
-
 /// Whether the first line of s ends in CR LF; null when s has no line end.
 fn crlfIn(s: []const u8) ?bool {
     const k = mem.findScalar(u8, s, '\n') orelse return null;
@@ -625,12 +623,14 @@ fn openComment(gap: []const u8) bool {
     return mem.findScalar(u8, lastLine(gap), ';') != null;
 }
 
+/// Whether gap s is whitespace alone, by what else a gap can hold: Clojure
+/// has more blanks than a space, a tab and the line ends.
 fn isSpace(s: []const u8) bool {
-    return mem.findNone(u8, s, " \t\r\n") == null;
+    return mem.findAny(u8, s, ";,") == null;
 }
 
 fn isBlank(s: []const u8) bool {
-    return mem.findNone(u8, s, blank_chars) == null;
+    return mem.findScalar(u8, s, ';') == null;
 }
 
 pub const Engine = struct {
@@ -1345,7 +1345,7 @@ pub const Engine = struct {
                 joined = gb;
             } else {
                 // The closer shared the line and moves up to what is left.
-                const kept = mem.trimEnd(u8, gb, blank_chars);
+                const kept = if (isBlank(gb)) "" else gb[0..cutOf(gb)];
                 joined = if (kept.len == 0) ga else try self.cat(&.{ kept, self.lineEnd(c, b + 1), ga });
             }
         }

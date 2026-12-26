@@ -54,23 +54,24 @@
   (let [n (note!)]
     (case (int (rnd 4)) 0 (str "#_d" n) 1 (str "#_ {:d " n "}") 2 (str "#_ #_ d" n " e") (str "#_[ d" n " ; in\n ]"))))
 
-(defn- odd-blank "A blank that no editor writes, now and then." []
-  (when (chance 0.03) (str (char (pick [0x0b 0x0c 0x1c 0x2003 0x3000])))))
+(defn- odd-blank "A blank that few editors write." []
+  (str (char (pick [0x0b 0x0c 0x1c 0x2003 0x3000]))))
 
 (defn- wild-gap []
   (case (int (rnd 12))
     (0 1 2) " " 3 "\n" 4 ", " 5 "  " 6 " ,\n  " 7 (str " " (comment-text) "\n") 8 (str " " (discard-text) " ")
-    9 (or (odd-blank) "\t") 10 (str (comment-text) "\n   ") "\n\n "))
+    9 (if (chance 0.2) (odd-blank) "\t") 10 (str (comment-text) "\n   ") "\n\n "))
 
 (defn- style [indent]
   (case (int (weighted 5 0 5 1 2 2))
     0 (let [sep (weighted 7 " " 3 ", " 1 "," 1 "  ")]
         {:open (constantly (if (chance 0.06) " " "")) :sep (constantly sep) :close (constantly (if (chance 0.06) " " ""))})
-    1 (let [in (str "\n" indent (pick [" " "  "])) c (if (chance 0.3) 0.3 0.0) d (if (chance 0.15) 0.2 0.0)
+    1 (let [in (str "\n" indent (pick [" " "  "])) odd? (chance 0.15) c (if (or odd? (chance 0.3)) 0.3 0.0) d (if (chance 0.15) 0.2 0.0)
             own-open (chance 0.25) own-close (chance 0.3) blank (if (chance 0.15) 0.3 0.0) comma (chance 0.1)
-            before (fn [] (str (when comma ",") (odd-blank) (when (chance c) (str " " (comment-text)))
+            odd (if odd? 0.6 0.0)
+            before (fn [] (str (when comma ",") (when (chance odd) (odd-blank)) (when (chance c) (str " " (comment-text)))
                                (when (chance blank) "\n") in
-                               (when (chance (/ c 2)) (str (comment-text) in))
+                               (when (chance (if odd? c (/ c 2))) (str (comment-text) in))
                                (when (chance d) (str (discard-text) (if (chance 0.5) in " ")))))]
         {:open (fn [] (if own-open in "")) :sep before
          :close (fn [] (let [k (when (chance c) (str " " (comment-text)))]
