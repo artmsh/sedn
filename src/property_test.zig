@@ -851,3 +851,17 @@ test "property: no text, program or tool call makes sedn crash or hang" {
         }
     }.law, 200);
 }
+
+test "the quotes an Edit writes are curled as the tool curls them" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // Seen with Claude Code: the first is what its Edit tool left.
+    for ([_][4][]const u8{
+        .{ "\u{2014}\u{201c}a\u{201d} \u{2013}\u{2018}b\u{2019} x", "\u{2014}\"a\" \u{2013}'b' x", "\u{2014}\"c\" \u{2013}'d' y", "\u{2014}\u{201c}c\u{201d} \u{2013}\u{2018}d\u{2019} y" },
+        .{ "\u{201c}a\u{201d}", "\"a\"", "\"b\" (\"c\") it's", "\u{201c}b\u{201d} (\u{201c}c\u{201d}) it's" },
+    }) |c| {
+        var s: hook.Simulation = .{ .a = arena.allocator(), .curl = true };
+        try std.testing.expectEqualStrings(c[3], (try s.apply(c[0], .{ .old = c[1], .new = c[2], .all = false })).?);
+        try std.testing.expect(s.curled);
+    }
+}

@@ -89,6 +89,15 @@ eq "a name that is none is found out" 'no no no' "$(known '(update-in [:a] frob)
 enum() { sed -n "s/^pub const $1 = enum {\(.*\)};/\1/p" "$root/src/engine.zig" | tr -d '@",' | names; }
 eq "--help lists every function there is" "$(enum Fn)" "$(cat fns)"
 eq "--help lists every predicate there is" "$(enum Named)" "$(cat preds)"
+# status: the sentence on exit codes in stdin, on one line
+status() { awk '/^Exit status: / { on = 1 } on { print } on && /error\.$/ { exit }' | tr '\n' ' ' | tr -d '`' | sed 's/ *$//'; }
+eq "GUIDE lists the exit codes of --help" "$(status <help)" "$(status <"$root/docs/GUIDE.md")"
+printf '{:a' >open.edn; codes=
+for args in '(identity) h.edn' '(get-in[:none]) h.edn' '(view[:none]) h.edn' '--check h.edn' '--check open.edn' '(frob) h.edn'; do
+  # shellcheck disable=SC2086 # a program without blanks and a file
+  "$sedn" $args >/dev/null 2>&1; codes="$codes $?"
+done
+eq "the exit codes are those" ' 0 1 1 0 1 2' "$codes"
 sed '/^Examples/,/^Exit/d' help >options
 for o in $(grep -oE '(^|[ ,|])--?[a-z][a-z-]*' options | grep -oE -- '--?[a-z][a-z-]*' | sort -u); do
   case $o in

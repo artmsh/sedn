@@ -69,7 +69,7 @@ done
 
 # --- what is selected
 u='\u'
-printf '{:n nil :f false :c [1 ; c\n 2] :v ["x" 2 :k] :m ^:q "s" :t #i "s" :bad "\\q" :e "a\\tb\\n\\"\\\\%s"}' "${u}0041" >sel.edn
+printf '{:n nil :f false :c [1 ; c\n 2] :v ["x" 2 :k] :m ^:q "s" :t #i "s" :bad "\\q" :e "a\\tb\\n\\"\\\\%s" :w ["ok" "\\q"] :all "\\t\\r\\n\\b\\f\\"\\\\\\101\\0%s%s"}' "${u}0041" "${u}00e9" "${u}d83d${u}de00" >sel.edn
 nl='~'  # stands for a line end
 while IFS='|' read -r args p want; do
   # shellcheck disable=SC2086 # an option or none
@@ -87,7 +87,9 @@ done <<'END'
 -r|(get-in [:n])|0:nil
 -r|(get-in [:e])|0:a	b~"\A
 -r|(get-in [:bad])|2:
+-r|(view (*> [:w] each))|2:
 END
+"$sedn" -r '(get-in [:all])' sel.edn >raw; printf '\t\r\n\b\f"\\A\000\303\251\360\237\230\200\n' | cmp -s - raw; eq "-r of every escape" 0 $?
 run '(get-in [:v]) (update-in [1] inc)' sel.edn; eq "an op after get-in works on what it selected" '0:["x" 3 :k]' "$rc:$out"
 run '(view-single [:f])' sel.edn; eq "view-single of false" 0:false "$rc:$out"
 run '(view-single (*> [:v] nothing))' sel.edn; eq "view-single of nothing: exit 2" 2: "$rc:$out"

@@ -133,6 +133,14 @@ installed() {
   each_move "installed"
   eq "the release install starts once for each real move" "$real" "$(settled "$real")"
   eq "the release install installs main's binary" v2 "$(cat "$HOME/.local/bin/fx")"
+  local log=$HOME/.local/state/fx/hook.log built n
+  ungated checkout -qf main; built=$(grep -c building "$log"); n=$(grep -c . "$w/installs")
+  echo words >doc.md; git add -A; try git commit -qm "documents only"; settled $((n + 1)) >/dev/null
+  eq "documents only: nothing is built" "$built skip" "$(grep -c building "$log") $(tail -n 1 "$log" | grep -o skip)"
+  # The stub build copies src/v.
+  git mv src/v src/w; try git commit -qm "does not build"; settled $((n + 2)) >/dev/null
+  eq "a commit that does not build: the old binary stays" v2 "$(cat "$HOME/.local/bin/fx")"
+  eq "and the failure is reported" "main@$(main)" "$(sed -n '1s/.* //p' "$HOME/.local/state/fx/FAILED")"
 }
 
 free_moves() {
