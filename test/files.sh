@@ -104,6 +104,7 @@ done
 run --arg x 1 --arg x 2 '(assoc-in [0] $x)' v.edn; eq "--arg twice: exit 2" "2:" "$rc:$out"
 says "--arg twice names it" 'x'
 run --arg x 1 --edn x 2 '(assoc-in [0] $x)' v.edn; eq "--arg and --edn of one name: exit 2" "2:" "$rc:$out"
+run --edn x '## Inf' '(assoc-in [0] $x)' v.edn; eq "--edn '## Inf': what is wrong" 'sedn: --edn x: a blank after ##' "$err"
 text=$'q" b\\ \n\r\t ; #_ $x é\x01'
 run --arg x "$text" '(assoc-in [0] $x)' v.edn; printf '%s' "$out" >w.edn
 run -r '(get-in [0])' w.edn; eq "--arg and -r give a text back" "$text" "$out"
@@ -193,6 +194,9 @@ done; done
 for u in 077:600 022:644 002:664; do
   rm -f m.edn; (umask ${u%:*}; "$sedn" -i "$put" m.edn); eq "-i creates a file under umask ${u%:*}" ${u#*:} "$(mode m.edn)"
 done
+
+printf '{:a 1}' >m.edn; chmod 4755 m.edn; run -i "$put" m.edn
+eq "-i keeps the setuid bit" 4755 "$(perl -e 'printf "%o", (stat shift)[2] & 07777' m.edn)"
 
 # --- the temporary file
 n=$(printf 'x%.0s' {1..251}).edn; printf '{:a 1}' >"$n"

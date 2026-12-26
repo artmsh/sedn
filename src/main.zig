@@ -403,7 +403,10 @@ fn bound(eng: *Engine, option: []const u8, key: []const u8, value: []const u8) e
     }
     if (doc_mod.describe(A, value, true)) |fault| die("--edn {s}: {s}", .{ key, fault });
     const form = eng.atom(value) catch die("--edn {s}: not one EDN form", .{key});
-    if (!(doc_mod.atEnd(form.src.doc, form.src.end) catch false)) die("--edn {s}: more than one EDN form", .{key});
+    if (!(doc_mod.atEnd(form.src.doc, form.src.end) catch false)) {
+        if (engine_mod.apart(form.src.doc, form.src.end - 1)) die("--edn {s}: a blank after {s}", .{ key, form.src.doc.text(form.src.end - 1) });
+        die("--edn {s}: more than one EDN form", .{key});
+    }
     return form;
 }
 
@@ -458,7 +461,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 die("unknown option {s} (see sedn --help)", .{arg});
             }
         } else if (i == 1 and mem.eql(u8, arg, "hook")) {
-            const input = readFd(0) catch die("stdin: read failed", .{});
+            const input = readFd(0) catch return 0;
             return hook.run(A, input);
         } else {
             words.append(A, arg) catch die("out of memory", .{});

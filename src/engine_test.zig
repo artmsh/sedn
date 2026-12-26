@@ -840,6 +840,12 @@ test "a bound name stands anywhere in a program" {
         .{ .p = "(assoc-in [:a] [\"x\"$n\"y\"])", .i = "{}", .w = "{:a [\"x\" 1 \"y\"]}", .binds = &.{.{ "n", "1" }} },
         .{ .p = "(assoc-in [:a] [$n #_($n $nope) ; $nope\n 2])", .i = "{}", .w = "{:a [1 #_($n $nope) ; $nope\n 2]}", .binds = &.{.{ "n", "1" }} },
         .{ .p = "(assoc-in [:a] $v)", .i = "{}", .w = "{:a [1 ; one\n 2]}", .binds = &.{.{ "v", "[1 ; one\n 2]" }} },
+        .{ .p = "(assoc-in [$i] 9)", .i = "[1 2]", .w = "[1 9]", .binds = &.{.{ "i", "-1" }} },
+        .{ .p = "(update-in [{:id $v} :n] inc)", .i = "[{:id :a :n 1} {:id :b :n 1}]", .w = "[{:id :a :n 1} {:id :b :n 2}]", .binds = &.{.{ "v", ":b" }} },
+        .{ .p = "(view (only $p))", .i = "[1 2 3]", .w = "2\n", .binds = &.{.{ "p", "#{2}" }} },
+        .{ .p = "(view (only $p))", .i = "[1 2 3]", .w = "1\n3\n", .binds = &.{.{ "p", "odd?" }} },
+        .{ .p = "(view (in [:zz] $nf))", .i = "{:a 1}", .w = "[0]\n", .binds = &.{.{ "nf", "[0]" }} },
+        .{ .p = "(assoc-in [$i] 9)", .i = "[1 2]", .binds = &.{.{ "i", ":x" }} },
         .{ .p = "(assoc-in [$k $k] $k)", .i = "{}", .w = "{x {x x}}", .binds = &.{.{ "k", "x" }} },
     });
 }
@@ -960,7 +966,21 @@ test "an added line ends as the lines around it do" {
         .{ .p = "(dissoc-in [:c])", .i = "{:b 2 ; b\r\n :c 3}", .w = "{:b 2 ; b\r\n}" },
         .{ .p = "(assoc-in [:a :y] 2)", .i = "{:a {:x\r\n     1}}", .w = "{:a {:x\r\n     1\r\n     :y 2}}" },
         .{ .p = "(assoc-in [:a] 1)", .i = "; c", .w = "; c\n{:a 1}\n" },
+        // Both line ends in one file: that of the lines around, else the document's first.
+        .{ .p = "(assoc-in [:b :e] 3)", .i = "{:a 1\r\n :b {:c 1\n     :d 2}}", .w = "{:a 1\r\n :b {:c 1\n     :d 2\n     :e 3}}" },
+        .{ .p = "(assoc-in [:c] 3)", .i = "{:a {:x 1\n     :y 2}\r\n :b 2}", .w = "{:a {:x 1\n     :y 2}\r\n :b 2\r\n :c 3}" },
+        .{ .p = "(assoc-in [:a :z] 1)", .i = "{:b 1\r\n :a {:k [1\n         2]}}", .w = "{:b 1\r\n :a {:k [1\n         2]\r\n     :z 1}}" },
+        .{ .p = "(assoc-in [:a :z] 1)", .i = "{:b 1\n :a {:k [1\r\n         2]}}", .w = "{:b 1\n :a {:k [1\r\n         2]\n     :z 1}}" },
     });
+}
+
+test "a line end is that of the document at hand, not of the one before it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var e: Engine = .{ .a = arena.allocator() };
+    const prog = "(assoc-in [:a :z] 1)";
+    try testing.expectEqualStrings("{:b 1\r\n :a {:k [1\n 2]\r\n     :z 1}}", try e.runText(prog, "{:b 1\r\n :a {:k [1\n 2]}}"));
+    try testing.expectEqualStrings("{:b 1\n :a {:k [1\n 2]\n     :z 1}}", try e.runText(prog, "{:b 1\n :a {:k [1\n 2]}}"));
 }
 
 test "an added entry leaves commas, blank lines and the line of the closer" {
@@ -989,6 +1009,9 @@ test "an added line is indented by characters, from where the collection stands"
         .{ .p = "(assoc-in [:kkkkkkk] {:a\n 1}) (assoc-in [:kkkkkkk :b] 2)", .i = "{}", .w = "{:kkkkkkk {:a\n 1\n :b 2}}" },
         .{ .p = "(update-in [:k 0] inc) (update-in [:k] conj 4)", .i = "{:k [1\n    ]}", .w = "{:k [2\n     4\n    ]}" },
         .{ .p = "(update-in [:k] conj 2)", .i = "{:k ^:m #{1\n }}", .w = "{:k ^:m #{1\n          2\n }}" },
+        // A tab before the collection stays one, a character outside ASCII is one column.
+        .{ .p = "(update-in [:é] assoc :z 1)", .i = "{\t:é {:k [1\n 2]}}", .w = "{\t:é {:k [1\n 2]\n \t    :z 1}}" },
+        .{ .p = "(update-in [:b] assoc :z 1)", .i = "{:a 1\n\t:b {:k [1\n 2]}}", .w = "{:a 1\n\t:b {:k [1\n 2]\n\t    :z 1}}" },
     });
 }
 
@@ -999,6 +1022,10 @@ test "sort takes strings by their characters" {
         .{ .p = "(sort)", .i = "[\"a!\" \"a\\tb\"]", .w = "[\"a\\tb\" \"a!\"]" },
         .{ .p = "(sort)", .i = "{\"b c\" 1 \"b\" 2}", .w = "{\"b\" 2 \"b c\" 1}" },
         .{ .p = "(sort)", .i = "[\"b\" :a 2 \"a\"]", .w = "[2 \"a\" \"b\" :a]" },
+        // What ends up beside a #_ form or a neighbour that it would join gets a space.
+        .{ .p = "(sort)", .i = "[z \"b\"#_x]", .w = "[\"b\" z #_x]" },
+        .{ .p = "(sort)", .i = "{z 1 \"b\"#_x 2}", .w = "{\"b\" 2 z #_x 1}" },
+        .{ .p = "(sort)", .i = "[z\"b\"1]", .w = "[1 \"b\" z]" },
     });
 }
 
@@ -1024,11 +1051,14 @@ test "merge of an empty map makes a map of nothing" {
         .{ .p = "(update-in [:m] merge {})", .i = "{:x 1}", .w = "{:x 1 :m {}}" },
         .{ .p = "(update-in [:m] merge nil)", .i = "{:x 1}", .w = "{:x 1}" },
         .{ .p = "(update-in [:m] merge nil {})", .i = "{:x 1}", .w = "{:x 1 :m {}}" },
+        // From 8 entries on the keys are hashed: ##NaN is still found by its spelling.
+        .{ .p = "(merge {1 1 2 2 3 3 4 4 5 5 6 6 7 7 ##NaN 9})", .i = "{##NaN 0, 1 0}", .w = "{##NaN 9, 1 1, 2 2, 3 3, 4 4, 5 5, 6 6, 7 7}" },
+        .{ .p = "(merge {1 1 2 2 3 3 4 4 5 5 6 6 7 7 ##NaN 9})", .i = "{}", .w = "{1 1 2 2 3 3 4 4 5 5 6 6 7 7 ##NaN 9}" },
     });
 }
 
 test "adding n elements takes memory in proportion to n" {
-    const n = 4000;
+    const n = 20_000;
     for ([_][2][]const u8{ .{ "(into [", "[]" }, .{ "(into [", "()" }, .{ "(into [", "#{}" }, .{ "(merge {", "{}" }, .{ "(assoc ", "{}" } }) |c| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
@@ -1210,6 +1240,9 @@ test "a character outside ASCII is the character" {
     try table(&.{
         .{ .p = "(conj 1)", .i = "#{\\nene}", .w = "#{\\nene 1}", .unread = true },
         .{ .p = "(conj 1)", .i = "#{\\\xf0\x9f\x98 \\\xff\xff\xff\xff}", .w = "#{\\\xf0\x9f\x98 \\\xff\xff\xff\xff 1}", .unread = true },
+    });
+    try table(&.{
+        .{ .p = "(update-in [0] str \"x\")", .i = "[\\\xc3\xa9a]", .w = "[\"\\\\\xc3\xa9ax\"]", .unread = true },
     });
     // Another spelling of a key that is there is refused for it as for any other.
     try fails("(assoc-in [\\" ++ "u00e9] 2)", "{\\\xc3\xa9 1}", "reads the same as the key");
@@ -1554,6 +1587,11 @@ test "E-51: keys of a #:ns map" {
         .{ .p = "(assoc-in [:x] 2)", .i = "#:db{:host 1}", .w = "#:db{:host 1 :_/x 2}" },
         .{ .p = "(assoc-in [:o/y] 2)", .i = "#:db{:host 1}", .w = "#:db{:host 1 :o/y 2}" },
         .{ .p = "(assoc-in [\"s\"] 2)", .i = "#:db{:host 1}", .w = "#:db{:host 1 \"s\" 2}" },
+        // :_/1 is no keyword to clojure.edn, which takes :1.
+        .{ .p = "(assoc-in [:1] 2)", .i = "#:db{:host 1}" },
+        .{ .p = "(merge {:1 2})", .i = "#:db{}" },
+        .{ .p = "(update all-keys (put :1a))", .i = "#:db{:host 1}" },
+        .{ .p = "(assoc-in [:1] 2)", .i = "{:db 1}", .w = "{:db 1 :1 2}" },
         .{ .p = "(dissoc-in [:db/host])", .i = "#:db{:host 1 :b 2}", .w = "#:db{:b 2}" },
         .{ .p = "(assoc-in [:a :db/host] 2)", .i = "{:a #:db{:host 1}}", .w = "{:a #:db{:host 2}}" },
     });
@@ -1601,6 +1639,9 @@ test "E-56: an empty document" {
         .{ .p = "(assoc-in [:a] 1)", .i = "; c", .w = "; c\n{:a 1}\n" },
         .{ .p = "(assoc-in [:a] 1)", .i = "; c\n\n", .w = "; c\n\n{:a 1}\n" },
         .{ .p = "(assoc-in [:a] 1)", .i = "#_ 5\n", .w = "#_ 5\n{:a 1}\n" },
+        .{ .p = "(assoc-in [:a] 1)", .i = "\n\n", .w = "\n\n{:a 1}\n" },
+        .{ .p = "(update-in [:a] conj 1)", .i = " \r\n", .w = " \r\n{:a [1]}\r\n" },
+        .{ .p = "(update [:a] (put 1))", .i = "\n\n", .w = "\n\n" },
         .{ .p = "(update [:a] (put 1))", .i = "; c\n", .w = "; c\n" },
         .{ .p = "(delete each)", .i = "", .w = "" },
         .{ .p = "(update it (put 1))", .i = "", .w = "" },
@@ -1768,7 +1809,7 @@ test "E-59: depth past the reader's 512 levels" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]usize{ 400, 600, 100_000 }) |n| {
+    for ([_]usize{ 400, 512, 513, 600, 100_000 }) |n| {
         const deep = try a.alloc(u8, 2 * n);
         @memset(deep[0..n], '[');
         @memset(deep[n..], ']');
@@ -1779,7 +1820,7 @@ test "E-59: depth past the reader's 512 levels" {
         // Written itself, it would have to be compared.
         var e: Engine = .{ .a = a };
         const got = e.runText("(update (only vector?) conj 1)", set);
-        if (n < 512) _ = try got else try testing.expectError(error.Fail, got);
+        if (n <= 512) _ = try got else try testing.expectError(error.Fail, got);
     }
     var path: std.ArrayList(u8) = .empty;
     for (0..512) |_| try path.appendSlice(a, ":a ");
@@ -1795,6 +1836,27 @@ test "E-65: identity through any lens leaves every byte" {
     for ([_][]const u8{ "it", "nothing", "each", "all-values", "all-keys", "all-entries", "[:hooks]", "(in [:hooks 0])", "(*> [:hooks] each each)", "(*> [:providers] each [:models] each all-values)", "(*> [:hooks] (xth 0) [:timeout])", "(*> [:skills] all-keys)", "(+> [:meta] [:tagged])", "(*> all-values maybe)", "(*> [:ns] all-keys)", "(*> [:ns] all-entries)", "(*> [:settings] indexed)", "(*> [:hooks] (only :id))", "(select-entries [:meta :ns])", "(*> all-values (conditionally coll?) each)", "(*> each each each each)" }) |lens| {
         errdefer std.debug.print("lens {s}\n", .{lens});
         try testing.expectEqualStrings(config, try run(a, try std.fmt.allocPrint(a, "(update {s} identity)", .{lens}), config));
+    }
+}
+
+test "E-65: view after update, and two updates in a row" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = "{:a 1 ; one\n :v [1 2, 3 \"s\"]\n :m {:x 4 :y -5} :s #{7 90}}\n";
+    // Stable under inc: what they focus on does not depend on the number.
+    for ([_][]const u8{ "[:a]", "(*> [:v] (only integer?))", "(*> [:m] all-values)", "(+> [:a] [:m :x])", "(*> [:v] (xth 1))", "(in [:m :y])", "(*> [:s] each)", "(*> all-values (conditionally number?))", "(*> [:m] all-entries (xth 1))", "(*> [:v] indexed [1] (conditionally number?))" }) |lens| {
+        errdefer std.debug.print("lens {s}\n", .{lens});
+        var want: std.ArrayList(u8) = .empty;
+        var seen: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, try run(a, try std.fmt.allocPrint(a, "(view {s})", .{lens}), doc), '\n');
+        while (lines.next()) |line| : (seen += 1) try want.print(a, "{d}\n", .{try std.fmt.parseInt(i64, line, 10) + 1});
+        try testing.expect(seen > 0);
+        try testing.expectEqualStrings(want.items, try run(a, try std.fmt.allocPrint(a, "(update {s} inc) (view {s})", .{ lens, lens }), doc));
+        try testing.expectEqualStrings(
+            try run(a, try std.fmt.allocPrint(a, "(update {s} + 2)", .{lens}), doc),
+            try run(a, try std.fmt.allocPrint(a, "(update {s} inc) (update {s} inc)", .{ lens, lens }), doc),
+        );
     }
 }
 

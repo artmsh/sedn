@@ -100,6 +100,10 @@ done
 call "a blank before a byte order mark goes" deny ' \xef\xbb\xbf{}\n' Edit '{"old_string":" ","new_string":""}'
 call "Write of a byte order mark" deny - Write "{\"content\":\"${u}feff{}\"}"
 has "it is named" '1:1: a byte order mark)'
+call "a Write over a file with a byte order mark, which stays" deny '\xef\xbb\xbf{:a 1}\n' Write '{"content":"{:a 2}\n"}'
+has "how to take it off" 'tail -c +4'
+call "whole lines for whole lines keep the CR after them" allow ';c\n"\n\r\nx"' Edit '{"old_string":";c\n\"\n","new_string":";d\n\"\n"}'
+call "a CR that ends no line stays" allow ';c\n"a\rb\r\n"' Edit '{"old_string":";c\n\"a","new_string":";d\n\"a"}'
 call "a file that is not UTF-8" deny '{:caf\xe9 1 :b 1}\n' Edit '{"old_string":":b 1","new_string":":b 2"}'
 
 # --- a message quotes little of the document
@@ -196,6 +200,12 @@ eq "hook: a long text that nearly matches everywhere" 0: "$?:$out"
 # --- JSON as it may come
 call "escapes in the input" deny '{:a "é"}\n' Edit "{\"old_string\":\"${u}00e9\",\"new_string\":\"${u}00e8\"}"
 call "a surrogate pair in the input" deny '{:a "😀"}\n' Edit "{\"old_string\":\"${u}d83d${u}de00\",\"new_string\":\"x\"}"
+# The tool writes half of a pair as U+FFFD.
+for half in d83d de00 "d83d${u}0041"; do
+  out=$(printf '%s' "{\"tool_name\":\"Write\",\"x\":\"${u}$half\",\"tool_input\":{\"file_path\":\"$dir/X.EDN\",\"content\":\"{\"}}" | "$sedn" hook 2>&1); rc=$?
+  eq "hook: half of a surrogate pair beside the call: $half" 0:deny "$rc:$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out" 2>&1)"
+done
+"$sedn" hook <&- >"$dir/closed" 2>&1; eq "hook: stdin closed, no decision" 0: "$?:$(cat "$dir/closed")"
 deep=$(printf '%10000s' ''); deep=${deep// /[}1${deep// /]}
 out=$(printf '{"x":%s,"tool_name":"Write","session_id":1,"tool_input":{"file_path":"%s","content":"{","y":[1]}}' "$deep" "$dir/X.EDN" | "$sedn" hook 2>&1); rc=$?
 eq "hook: 10,000 nested arrays beside the call" 0:deny "$rc:$(jq -r '.hookSpecificOutput.permissionDecision' <<<"$out" 2>&1)"

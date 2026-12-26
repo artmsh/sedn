@@ -55,6 +55,11 @@ one vector|[|1|]|(count)|750000
 empty lists|[|()|]|(count)|500000
 END
 
+# --- 80,000 collections of one line that each get an entry: the line end to write is looked up once
+{ printf '['; yes '{:id 12345 :name "a name of some length" :tags [:x :y]}' | head -n 80000 | tr '\n' ' '; printf ']'; } >row.edn
+perl -e 'alarm 20; exec @ARGV' "$sedn" -i '(assoc-in [* :z] 1)' row.edn; eq "80,000 maps of one line: in proportion to the text" 0:80000 "$?:$(grep -o ':z 1}' row.edn | grep -c .)"
+rm -f row.edn
+
 # --- a fault: an edit and --check name the same place, and the file stays
 line='{:k "v"} ; c'; half=$(fill 780000 "$line"; echo x); half=${half%x}  # 60000 lines
 while IFS='|' read -r name a b c want; do
@@ -66,7 +71,7 @@ done <<'END'
 a stray closer at the start|[] ]\n|||1:4: unexpected ]
 a stray closer in the middle||)\n||60001:1: unexpected )
 a stray closer at the end|||}|120001:1: unexpected }
-a bracket never closed|||[1|120001:3: unterminated collection
+a bracket never closed|||[1|120001:3: unterminated collection, [ at 120001:1 is not closed
 the wrong closer, far away|[||}|120001:1: unexpected }
 a # before nothing||[1 # ]\n||60001:4: unexpected #
 a string never closed||"x\n||120001:7: unexpected "} ; c
@@ -107,13 +112,13 @@ cp big0.edn t/big.edn; "$sedn" -i "$inc" t/big.edn; eq "the run after that works
 { printf '{:a 0 :l ['; fill 20000 1 | tr '\n' ' '; printf ']}'; } >t/s.edn; len=$(size t/s.edn)
 ( while [ ! -e stop ]; do
     IFS= read -r -d '' text <t/s.edn; touch reads
-    case ${#text}:$text in $((len))':{:a '*']}' | $((len + 1))':{:a '*']}') ;; *) echo "${#text} bytes" ;; esac
+    case ${#text}:$text in $((len))':{:a '*']}' | $((len + 1))':{:a '*']}' | $((len + 2))':{:a '*']}') ;; *) echo "${#text} bytes" ;; esac
   done ) >torn 2>&1 & reader=$!
 while [ ! -e reads ] && kill -0 $reader 2>/dev/null; do :; done
-for ((i = 0; i < 40; i++)); do "$sedn" -i "$inc" t/s.edn; done
+for ((i = 0; i < 200; i++)); do "$sedn" -i "$inc" t/s.edn; done
 touch stop; wait $reader
-eq "a reader during 40 runs sees whole files" "" "$(cat torn)"
-eq "40 runs one after the other" 40 "$("$sedn" '(get-in [:a])' t/s.edn)"
+eq "a reader during 200 runs sees whole files" "" "$(cat torn)"
+eq "200 runs one after the other" 200 "$("$sedn" '(get-in [:a])' t/s.edn)"
 pids=(); for ((i = 0; i < 8; i++)); do "$sedn" -i "$inc" t/s.edn & pids+=($!); done; wait "${pids[@]}"
 "$sedn" --check t/s.edn; eq "8 runs at once leave a whole file" 0 $?
 eq "8 runs at once leave nothing else" '' "$(leftovers t)"

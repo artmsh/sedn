@@ -96,7 +96,7 @@ pub const Doc = struct {
 };
 
 /// To Clojure it is a letter: a file that begins with it reads as one symbol, whatever follows.
-const BOM = "\xef\xbb\xbf";
+pub const BOM = "\xef\xbb\xbf";
 
 /// How many characters of a document a message quotes at most.
 const QUOTED: usize = 60;
@@ -158,12 +158,31 @@ pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
             d.writeMessage(&aw.writer) catch return "out of memory";
         } else if (d.lexeme.len == 0) {
             aw.writer.writeAll(if (e == error.UnterminatedCollection) "unterminated collection" else "unexpected end of input") catch return "out of memory";
+            if (e == error.UnterminatedCollection) if (openBracket(arena, src)) |b| {
+                aw.writer.print(", {s} at {d}:{d} is not closed", .{ b.text, b.line, b.col }) catch return "out of memory";
+            };
         } else {
             aw.writer.print("unexpected {s}", .{d.lexeme}) catch return "out of memory";
         }
         return aw.written();
     };
     return null;
+}
+
+/// The innermost bracket still open where src ends. O(src).
+fn openBracket(arena: Allocator, src: []const u8) ?struct { text: []const u8, line: usize, col: usize } {
+    const t = reader.tape.Tape.build(arena, src) catch return null;
+    var open: std.ArrayList(u32) = .empty;
+    for (t.tags, 0..) |tag, i| switch (tag) {
+        .lparen, .lbracket, .lbrace, .hash_set, .hash_fn => open.append(arena, @intCast(i)) catch return null,
+        .rparen, .rbracket, .rbrace => _ = open.pop(),
+        else => {},
+    };
+    if (open.items.len == 0) return null;
+    const k = open.items[open.items.len - 1];
+    const before = src[0..t.starts[k]];
+    const line = if (std.mem.findScalarLast(u8, before, '\n')) |nl| nl + 1 else 0;
+    return .{ .text = src[t.starts[k]..t.ends[k]], .line = std.mem.countScalar(u8, before, '\n') + 1, .col = before.len - line + 1 };
 }
 
 /// True when `a` and `b` hold the same tokens in the same order, whatever the

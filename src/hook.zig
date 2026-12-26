@@ -289,7 +289,11 @@ fn trim(text: []const u8) []const u8 {
 pub fn verdict(a: Allocator, tool: []const u8, path: []const u8, before: ?[]const u8, after: []const u8) Allocator.Error!?[]const u8 {
     if (before) |old| if (doc_mod.sameTokens(a, old, after)) return null;
     if (doc_mod.describe(a, after, true)) |why| {
-        return try std.fmt.allocPrint(a, "This {s} would leave {s} unreadable as EDN ({s}).\n{s}", .{ tool, path, why, guide });
+        const mark = if (mem.startsWith(u8, after, doc_mod.BOM) and mem.startsWith(u8, before orelse "", doc_mod.BOM))
+            "Edit and Write keep the byte order mark of a file; take it off first: tail -c +4 FILE > NEW.\n"
+        else
+            "";
+        return try std.fmt.allocPrint(a, "This {s} would leave {s} unreadable as EDN ({s}).\n{s}{s}", .{ tool, path, why, mark, guide });
     }
     const old = before orelse return null;
     if (doc_mod.describe(a, old, true) != null) return null;
@@ -316,8 +320,36 @@ fn filePath(a: Allocator, given: []const u8) Allocator.Error![]const u8 {
     return std.fs.path.resolvePosix(a, if (home) |h| &.{ mem.span(h), path[2..] } else &.{path});
 }
 
+/// json with an escaped half of a surrogate pair as U+FFFD, which is what the tools
+/// write for one; std.json takes none. A backslash stands only inside a string.
+fn paired(a: Allocator, json: []const u8) Allocator.Error![]const u8 {
+    var out: ?[]u8 = null;
+    var i: usize = 0;
+    while (mem.findScalarPos(u8, json, i, '\\')) |k| {
+        i = k + 2;
+        const high = surrogate(json[k..]) orelse continue;
+        i = k + 6;
+        if (high) if (surrogate(json[i..])) |next| if (!next) {
+            i += 6;
+            continue;
+        };
+        if (out == null) out = try a.dupe(u8, json);
+        @memcpy(out.?[k + 2 ..][0..4], "fffd");
+    }
+    return out orelse json;
+}
+
+/// Whether the escape that text starts with is the first half of a pair; null
+/// when it is no half.
+fn surrogate(text: []const u8) ?bool {
+    if (text.len < 6 or text[0] != '\\' or text[1] != 'u') return null;
+    const unit16 = std.fmt.parseInt(u16, text[2..6], 16) catch return null;
+    return if (unit16 & 0xf800 == 0xd800) unit16 < 0xdc00 else null;
+}
+
 pub fn run(a: Allocator, input: []const u8) u8 {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, a, input, .{ .duplicate_field_behavior = .use_last }) catch return 0;
+    const json = paired(a, input) catch return 0;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .duplicate_field_behavior = .use_last }) catch return 0;
     const tool = str(root, "tool_name") orelse return 0;
     if (root != .object) return 0;
     const ti = root.object.get("tool_input") orelse return 0;
@@ -327,7 +359,10 @@ pub fn run(a: Allocator, input: []const u8) u8 {
     const before: ?[]const u8 = main_mod.readPath(path_z) catch return 0;
 
     if (mem.eql(u8, tool, "Write")) {
-        const after = str(ti, "content") orelse return 0;
+        const content = str(ti, "content") orelse return 0;
+        // The tool keeps the byte order mark of the file it writes over.
+        const marked = mem.startsWith(u8, before orelse "", doc_mod.BOM) and !mem.startsWith(u8, content, doc_mod.BOM);
+        const after = if (marked) mem.concat(a, u8, &.{ doc_mod.BOM, content }) catch return 0 else content;
         return deny(a, (verdict(a, tool, path, before, after) catch return 0) orelse return 0);
     }
     var edits: std.ArrayList(Edit) = .empty;

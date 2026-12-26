@@ -45,7 +45,7 @@ a character of two bytes|"é" }|1:6: unexpected }
 a character of four bytes|"😀" }|1:8: unexpected }
 after CRLF|1\r\n2\r\n }|3:2: unexpected }
 after a string of two lines|"a\nbc" }|2:5: unexpected }
-a collection left open|{:a [1 2]\n :b [3\n|3:1: unterminated collection
+a collection left open|{:a [1 2]\n :b [3\n|3:1: unterminated collection, [ at 2:5 is not closed
 the wrong closer|{:a [1 2]\n :b [3}\n|2:7: unexpected }
 a string left open|{:a 1\n :b "x\n :c 2}\n|2:5: unexpected "x
 a repeated key|{:a 1\n :b 2 :a 3}|2:7: Duplicate key: :a
@@ -66,6 +66,14 @@ an auto-resolved map|[1 #::{:a 1}]|1:4: Invalid token: ::
 END
 nest() { local s; s=$(printf "%$1s" ''); printf '%s%s' "${s// /[}" "${s// /]}"; }
 nest 512 | "$sedn" --check; eq "--check takes 512 levels" 0 $?
+while IFS='|' read -r text open; do
+  eq "--check of '$text' names the innermost open bracket" "$open is not closed" "$(printf '%b' "$text" | "$sedn" --check 2>&1 | sed 's/.*collection, //')"
+done <<'END'
+[1 {:a (2|( at 1:8
+{:a [1 (2) {}\n #{"]" ; }\n|#{ at 2:2
+#t ^:m {:é [1] \\]|{ at 1:8
+(count|( at 1:1
+END
 eq "--check refuses 513 levels" "stdin:1:513: Nesting too deep" "$(nest 513 | "$sedn" --check 2>&1)"
 
 # --- valid
@@ -80,6 +88,7 @@ while IFS='|' read -r name text want; do
 done <<'END'
 Clojure syntax|{:a 'x :b #"r" :c @y}|0::{:a 'x :b #"r" :c @y :n 1}
 an odd map elsewhere|{:z {:q} :a 1}|0::{:z {:q} :a 1 :n 1}
+an odd map itself|{:z}|2:sedn: d.edn: a map literal holds an odd number of forms:{:z}
 a repeated key|{:a 1 :a 2}|0::{:a 1 :a 2 :n 1}
 a stray closer|{:a 1}}|2:sedn: d.edn:1:7: unexpected }:{:a 1}}
 a bracket left open|{:a [1}|2:sedn: d.edn:1:7: unexpected }:{:a [1}

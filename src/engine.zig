@@ -545,7 +545,7 @@ fn splits(d: *const Doc, i: u32) bool {
 
 /// Whether token i is a ## or #: with a blank before its name, which is then a
 /// token of its own: ## Inf is one form and so is #: a{}, unlike what skip says.
-fn apart(d: *const Doc, i: u32) bool {
+pub fn apart(d: *const Doc, i: u32) bool {
     return switch (d.tags[i]) {
         .float, .namespaced_map => d.ends[i] - d.starts[i] == 2 and d.src[d.starts[i]] == '#',
         else => false,
@@ -656,6 +656,8 @@ pub const Engine = struct {
     index: ?*KeyIndex = null,
     /// The document, as against the program and what its names are bound to.
     input: ?*const Doc = null,
+    /// Whether its first line ends in CR LF, once asked: finding it can take the whole text.
+    input_crlf: ?bool = null,
 
     fn fail(self: *Engine, comptime f: []const u8, args: anytype) Error {
         self.msg = try std.fmt.allocPrint(self.a, f, args);
@@ -967,6 +969,8 @@ pub const Engine = struct {
         {
             stored = try self.atom(try self.cat(&.{ atomPrefix(key), colon, name[n.len + 1 ..] }));
         } else if (mem.findScalar(u8, name, '/') == null) {
+            // clojure.edn takes :1, but no name that begins with a digit after a namespace.
+            if (name.len > 0 and std.ascii.isDigit(name[0])) return self.fail("{s} cannot be written as a key of this #:{s} map", .{ try self.show(key), n });
             stored = try self.atom(try self.cat(&.{ atomPrefix(key), colon, "_/", name }));
         }
         if (!try self.eql(try self.qualified(n, stored), key))
@@ -1183,7 +1187,8 @@ pub const Engine = struct {
             if (crlfIn(items[items.len - 1 - k].gap)) |crlf| return if (crlf) "\r\n" else "\n";
         }
         const d = self.input orelse return "\n";
-        return if (crlfIn(d.src) orelse false) "\r\n" else "\n";
+        if (self.input_crlf == null) self.input_crlf = crlfIn(d.src) orelse false;
+        return if (self.input_crlf.?) "\r\n" else "\n";
     }
 
     /// Whether the first entry of c runs over more than one line.
@@ -1479,9 +1484,9 @@ pub const Engine = struct {
     const Under = enum { nothing, tag, key_under_tag };
 
     fn keyOf(self: *Engine, f: Form, depth: usize, outer: Under) Error!?[]const u8 {
-        if (depth > MAX_DEPTH) return null;
         const kind = kindOf(f);
         if (kind == .atom) return try self.atomKey(f, outer);
+        if (depth >= MAX_DEPTH) return null;
         const ns = nsOf(f);
         var tags = try self.tagsOf(f);
         if (ns) |n| {
@@ -2653,6 +2658,7 @@ pub const Engine = struct {
         const d = try self.a.create(Doc);
         d.* = try Doc.init(self.a, src);
         self.input = d;
+        self.input_crlf = null;
         const t = try self.top(d);
         const vi = try self.vals(t);
         var outs: std.ArrayList(Form) = .empty;
