@@ -1089,16 +1089,13 @@ test "a message quotes one line of the document, 60 characters at most" {
     }
 }
 
-test "a set tells apart what it hashes apart, under a tag too" {
+test "forms that Clojure's = takes for one are one, in a set and in a map, under a tag too" {
+    // A Clojure set can keep both, or refuse them: that depends on bits of their hashes.
     try table(&.{
-        .{ .p = "(conj #t #{1.0M})", .i = "#{#t #{1M}}", .w = "#{#t #{1M} #t #{1.0M}}" },
-        .{ .p = "(conj #t #{-0.0})", .i = "#{#t #{0.0}}", .w = "#{#t #{0.0} #t #{-0.0}}" },
-        .{ .p = "(conj #t {1.0M 2})", .i = "#{#t {1M 2}}", .w = "#{#t {1M 2} #t {1.0M 2}}" },
+        .{ .p = "(conj #t #{1.0M})", .i = "#{#t #{1M}}", .w = "#{#t #{1M}}" },
+        .{ .p = "(conj #t [#{-0.0}])", .i = "#{#t [#{0.0}]}", .w = "#{#t [#{0.0}]}" },
         .{ .p = "(conj #t #{1N})", .i = "#{#t #{1}}", .w = "#{#t #{1}}" },
-        .{ .p = "(conj 1.0M)", .i = "#{1M}", .w = "#{1M}" },
-        .{ .p = "(into [#t #{1.0M} 1 2 3 4 5 6 7])", .i = "#{#t #{1M}}", .w = "#{#t #{1M} #t #{1.0M} 1 2 3 4 5 6 7}" },
-        .{ .p = "(assoc-in [:a] #{#t #{1M} #t #{1.0M}})", .i = "{}", .w = "{:a #{#t #{1M} #t #{1.0M}}}" },
-        // A small map compares its keys with = alone, so there they are one.
+        .{ .p = "(conj #t [1N])", .i = "#{#t [1]}", .w = "#{#t [1] #t [1N]}" },
         .{ .p = "(assoc-in [#t #{1.0M}] 2)", .i = "{#t #{1M} 1}" },
     });
 }
