@@ -90,6 +90,31 @@ a BOM|\xef\xbb\xbf{}|2:sedn: d.edn:1:1: a byte order mark:﻿{}
 a tag without a form|{:a #b}|2:sedn: d.edn:1:7: unexpected }:{:a #b}
 END
 
+# --- a program and an --edn value are EDN, whatever the document holds
+while IFS='|' read -r name form fault; do
+  printf '{:a 1}' >d.edn
+  out=$("$sedn" -i "(assoc-in [:n] [$form])" d.edn 2>&1)
+  eq "a program with $name" "2:sedn: program: 1:17: $fault:{:a 1}" "$?:$out:$(cat d.edn)"
+  out=$("$sedn" -i --edn v "$form" '(assoc-in [:n] $v)' d.edn 2>&1)
+  eq "--edn with $name" "2:sedn: --edn v: 1:1: $fault:{:a 1}" "$?:$out:$(cat d.edn)"
+done <<'END'
+a quote|'x|' not allowed in EDN
+a deref|@x|@ not allowed in EDN
+a var|#'x|#' not allowed in EDN
+a regex|#"x"|#" not allowed in EDN
+a function|#(x)|#( not allowed in EDN
+a syntax quote|`x|` not allowed in EDN
+an unquote|~x|~ not allowed in EDN
+a splice|~@x|~@ not allowed in EDN
+a reader conditional|#?(:clj 1)|Conditional read not allowed
+a read-eval|#=(x)|#= not supported
+an auto-resolved keyword|::k|Invalid token: ::
+an auto-resolved map|#::{:a 1}|Invalid token: ::
+END
+printf "{:a 'x :b 1}" >d.edn
+eq "a path cannot name a quoted key" 2 "$("$sedn" "(get-in ['x])" d.edn >/dev/null 2>&1; echo $?)"
+eq "a program with metadata and a tag" "{:a 'x :b #t ^:m [1]}" "$("$sedn" '(assoc-in [:b] #t ^:m [1])' d.edn 2>&1)"
+
 printf '\r\n{:a 1} ; \x00\xff\r\n; "[\r\n' >d.edn; printf '\r\n{:a 2} ; \x00\xff\r\n; "[\r\n' >want
 "$sedn" -i '(update-in [:a] inc)' d.edn; cmp d.edn want; eq "an edit keeps CRLF, a NUL and bytes that are not UTF-8" 0 $?
 

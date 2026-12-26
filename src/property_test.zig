@@ -806,6 +806,8 @@ test "property: no text, program or tool call makes sedn crash or hang" {
         fn law(g: *Gen) anyerror!void {
             g.strict = g.once(2);
             const d = try g.doc(.{ .coll = true }, 1);
+            // Clojure's syntax in a program is refused before the document is read.
+            g.strict = true;
             const op = try g.op(d.root());
             const src = switch (g.below(4)) {
                 0 => d.src,
@@ -830,8 +832,7 @@ test "property: no text, program or tool call makes sedn crash or hang" {
             }
             const good = sedn.doc.describe(g.a, src, true) == null;
             if (e.runText(program, src)) |out| {
-                // Clojure's syntax in the program can go into the document: not EDN then.
-                if (good) if (sedn.doc.describe(g.a, out, false)) |why| return g.no("it does not parse any more: {s}\nin {s}", .{ why, out });
+                if (good) if (sedn.doc.describe(g.a, out, true)) |why| return g.no("it is not EDN any more: {s}\nin {s}", .{ why, out });
                 _ = try hook.verdict(g.a, "Write", "a.edn", src, out);
             } else |err| if (err == error.Fail) {
                 if (e.msg.len == 0 or (program.ptr == op.ptr and e.msg.len > 2000)) return g.no("a message of {d} bytes", .{e.msg.len});

@@ -82,7 +82,8 @@ const usage =
     \\  pos? neg? zero? identity
     \\
     \\$NAME in a program stands for the value bound with --arg NAME TEXT (a string, quoted
-    \\and escaped for you) or --edn NAME EDN (any form), under a tag, a quote or metadata too.
+    \\and escaped for you) or --edn NAME EDN (any form), under a tag or metadata too. The
+    \\program and EDN are EDN, not Clojure source: 'x, #"re", @x, #(f) and ::k are errors.
     \\
     \\  -i, --in-place    write the result back to each FILE
     \\  -r, --raw         print a selected string as its characters, not as a literal;
@@ -400,7 +401,7 @@ fn bound(eng: *Engine, option: []const u8, key: []const u8, value: []const u8) e
         buf.append(A, '"') catch die("out of memory", .{});
         return eng.atom(buf.items) catch die("out of memory", .{});
     }
-    if (doc_mod.describe(A, value, false)) |fault| die("--edn {s}: {s}", .{ key, fault });
+    if (doc_mod.describe(A, value, true)) |fault| die("--edn {s}: {s}", .{ key, fault });
     const form = eng.atom(value) catch die("--edn {s}: not one EDN form", .{key});
     if (!(doc_mod.atEnd(form.src.doc, form.src.end) catch false)) die("--edn {s}: more than one EDN form", .{key});
     return form;

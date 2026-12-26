@@ -50,6 +50,7 @@ A *form* is one EDN value with its metadata and tags. A *focus* is a value a len
 - … print what `get-in` or `view` selects, one value per line, as it is written in the file and nothing else, in order to feed it to another program. Exit status 1 says nothing was selected. Ops after a `get-in` work on the selection. † (guide Programs, readme Usage; `fea3464`)
 - … print a selected string as its characters with `-r`, in order to use it in a shell without unquoting it. † (help, readme Usage; `fea3464`)
 - … bind `$NAME` with `--arg NAME TEXT`, quoted and escaped for me, or exactly one form with `--edn NAME EDN`, and read a program from a file with `-f`, in order to keep shell quoting out of the program. A bound name is replaced everywhere outside strings, comments and `#_` forms; an unbound one, or one bound twice, is an error. (guide Programs; `fea3464`; dk 2195)
+- … get an error when a program or an `--edn` value holds syntax that only Clojure has, such as `'x`, `#"re"` or `::k`, in order that an edit does not turn a valid file into one `clojure.edn` misreads. (guide Programs; dk 2247)
 - … put options anywhere on the command line, in order that a forgotten one can go at the end. With `--check` or `-f` every other argument is a file; otherwise the first is the program. `sedn a.edn --check` once checked stdin and passed. † (dk 2195)
 
 ## Lenses
@@ -122,7 +123,8 @@ Seen in the code of `fca26b0`. None of it is a requirement.
 - It builds on macOS only and there is no CI (readme; dk 1034).
 - No op edits comments. `sort` puts integers first by value and the rest by text, and moves forms through the layout, so a comment stays on its line while its entry moves. An inserted value keeps the layout it had in the program (readme Limitations; dk 2195).
 - An edit is not a full parse: an odd map off the path goes out as it came in (readme Limitations).
-- A program may hold Clojure-only syntax, so `-i` can write a file that `--check` rejects. `'x` and `(symbol "x")` are taken literally as keys, which twice broke a `bb.edn` (sessions 12-15 and 12-23). Whether to refuse such syntax is open with the owner (dk 2195).
+- A program is data and is not evaluated: `(symbol "x")` in a path is a list, taken literally as a key. This and `'x`, now refused, twice broke a `bb.edn` (sessions 12-15 and 12-23).
+- A document that holds Clojure-only syntax can be edited around it, but a program cannot name a key such as `'x` (guide Programs; dk 2247).
 - A path that selects nothing with `*` or a map is no change and no message; under a missing key the map is a new key. A path uses the first of duplicate keys (dk 2195).
 - Validity is clz-reader's, which reads as Clojure 1.12.8 does but for rare cases such as `٣` (readme Limitations; dk 2242). An op is refused beside `## Inf` or `a@b`, which would be edited as two forms (guide Limits; dk 2242).
 - `--check` and the hook stop at 512 levels of nesting, and so does a path; a lens write into a set deeper than that is refused (dk 2195).

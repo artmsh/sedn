@@ -65,8 +65,13 @@ program works on what it selected, so `(get-in [:deps]) (keys)` prints the depen
 
 `$NAME` in a program stands for a value bound on the command line: `--arg NAME TEXT` binds a
 string, quoted and escaped, and `--edn NAME EDN` binds any form. That keeps shell quoting out of
-the program. It is replaced wherever it stands as a form, under a tag, a quote or metadata too, but
-not inside strings, comments and `#_` forms; a name that is not bound is an error.
+the program. It is replaced wherever it stands as a form, under a tag or metadata too, but not
+inside strings, comments and `#_` forms; a name that is not bound is an error.
+
+A program and an `--edn` value are read as `--check` reads a file, so syntax that only Clojure has is
+an error: `'x`, `#"re"`, `@x`, `#(f)`, `::k`, `#?(...)`. Write a symbol key as `[x]`, not `['x]`. A
+document that already holds such syntax can still be edited, but a program cannot name what is
+written with it.
 
 | Option | Effect |
 |---|---|

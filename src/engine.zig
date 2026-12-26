@@ -2485,7 +2485,7 @@ pub const Engine = struct {
     /// Reads a program: one or more (op ...) forms, run in order.
     pub fn compile(self: *Engine, text: []const u8, binds: []const Bind) Error!Program {
         self.binds = binds;
-        if (doc_mod.describe(self.a, text, false)) |why| return self.fail("program: {s}", .{why});
+        if (doc_mod.describe(self.a, text, true)) |why| return self.fail("program: {s}", .{why});
         const d = try self.a.create(Doc);
         d.* = Doc.init(self.a, text) catch |e| switch (e) {
             error.Syntax => return self.fail("program: unbalanced brackets", .{}),
@@ -2493,7 +2493,7 @@ pub const Engine = struct {
         };
         const bound = try self.bindNames(d);
         if (bound.ptr != d.src.ptr) {
-            if (doc_mod.describe(self.a, bound, false)) |why| return self.fail("program, its names bound: {s}", .{why});
+            if (doc_mod.describe(self.a, bound, true)) |why| return self.fail("program, its names bound: {s}", .{why});
             d.* = try Doc.init(self.a, bound);
         }
         const forms = try self.top(d);

@@ -171,6 +171,8 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
   `#inst` and `#uuid` hold is not looked at, `#{##NaN ##NaN}` is no duplicate, a tag may begin outside
   ASCII (`#日本 1`), `#: a{}` is refused, a comment may stand between `#:a` and its map, a carriage
   return alone ends no comment, and a set or map under a tag tells the keys `1` and `1N` apart.
+- A program and an `--edn` value are EDN, not Clojure source: `'x`, `#"re"` or `::k` in one is an
+  error. A document that holds such syntax can be edited around it.
 - sedn refuses two things that `clojure.edn` takes for part of a name: a quote (`'x`) and a byte order
   mark.
 - An op refuses to work in a collection with a blank after `##` (`## Inf`), or with an atom that
