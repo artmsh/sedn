@@ -97,6 +97,7 @@ has "the name at fault is quoted whole" 'Invalid token: é/)'
 for text in '{:a “x”}' '{:a —}' '[1 😀]' '[é]' '{:café 1}' '[1　2]' '[a:b :http://x.y/z]'; do
   call "Write of $text, which is EDN" allow - Write "$(jq -cn --arg c "$text" '{content:$c}')"
 done
+call "a blank before a byte order mark goes" deny ' \xef\xbb\xbf{}\n' Edit '{"old_string":" ","new_string":""}'
 call "Write of a byte order mark" deny - Write "{\"content\":\"${u}feff{}\"}"
 has "it is named" '1:1: a byte order mark)'
 call "a file that is not UTF-8" deny '{:caf\xe9 1 :b 1}\n' Edit '{"old_string":":b 1","new_string":":b 2"}'

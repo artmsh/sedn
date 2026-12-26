@@ -853,9 +853,9 @@ pub const Engine = struct {
             switch (d.tags[i]) {
                 .meta, .hash_discard => i = d.skip(i + 1, 1) catch unreachable,
                 else => {
-                    // Ended each, or #a #b would be #a#b.
+                    // Ended each, or #a #b would be #a#b, by what no name can hold.
                     try buf.appendSlice(self.a, d.text(i));
-                    try buf.append(self.a, 0);
+                    try buf.append(self.a, ' ');
                     i += 1;
                 },
             }
@@ -1412,39 +1412,44 @@ pub const Engine = struct {
     /// does, with the reader's own decoding: an integer by its value (1, +1,
     /// 1N, 0x1 and 2/2 are one), a ratio reduced, a float and a decimal by
     /// value (1M and 1.0M are one), a string and a character by what they
-    /// stand for, the rest by spelling.
-    fn atomKey(self: *Engine, f: Form, in_tag: bool) Error![]const u8 {
+    /// stand for, the rest by spelling. Under a tag (strict) Clojure compares
+    /// with Java's equals: 1N is not 1 there, 1.0M not 1M, -0.0 not 0.0, and
+    /// one ##NaN is another.
+    fn atomKey(self: *Engine, f: Form, under_tag: bool) Error![]const u8 {
         const tags = try self.tagsOf(f);
+        const strict = under_tag or tags.len > 0;
         const p = reader.parser;
-        const text = if (bareToken(f)) |t| switch (t.tag) {
+        const big: []const u8 = if (strict) "n" else "i";
+        const read: ?[]const u8 = if (bareToken(f)) |t| switch (t.tag) {
             .integer => switch (p.decodeInteger(t.text)) {
                 .integer => |v| try std.fmt.allocPrint(self.a, "i{d}", .{v}),
-                .big_int => |s| try self.cat(&.{ "i", if (mem.eql(u8, s, "-0")) "0" else mem.trimStart(u8, s, "+") }),
-                .big_int_mag => |m| try self.cat(&.{ "i", try m.format(self.a) }),
+                .big_int => |s| try self.cat(&.{ big, if (mem.eql(u8, s, "-0")) "0" else mem.trimStart(u8, s, "+") }),
+                .big_int_mag => |m| try self.cat(&.{ big, try m.format(self.a) }),
                 .ratio => |r| try std.fmt.allocPrint(self.a, "r{d}/{d}", .{ r.numerator, r.denominator }),
-                .invalid => t.text,
+                .invalid => null,
             },
             .float => switch (p.decodeFloat(t.text)) {
                 .float => |v| if (std.math.isNan(v)) nan: {
-                    // ##NaN equals nothing, itself included, but under a tag Clojure compares with
-                    // equals, to which it is one value.
-                    if (in_tag or tags.len > 0) break :nan "nan";
+                    // ##NaN equals nothing, itself included.
+                    if (strict) break :nan "nan";
                     self.nans += 1;
                     break :nan try std.fmt.allocPrint(self.a, "nan{d}", .{self.nans});
-                } else try std.fmt.allocPrint(self.a, "f{d}", .{if (v == 0) 0 else v}),
-                .big_decimal => |s| try self.decimalKey(s),
-                .invalid => t.text,
+                } else try std.fmt.allocPrint(self.a, "f{d}", .{if (v == 0 and !strict) 0 else v}),
+                .big_decimal => |s| try self.decimalKey(s, strict),
+                .invalid => null,
             },
-            .character => if (charIn(t.text)) |ch| try std.fmt.allocPrint(self.a, "c{d}", .{ch}) else t.text,
-            .string => if (p.Parser.unescape(self.a, t.text[1 .. t.text.len - 1])) |u| try self.cat(&.{ "s", u }) else |_| t.text,
-            else => atomText(f),
-        } else atomText(f);
-        return self.cat(&.{ tags, "\x01", text });
+            .character => if (charIn(t.text)) |ch| try std.fmt.allocPrint(self.a, "c{d}", .{ch}) else null,
+            .string => if (p.Parser.unescape(self.a, t.text[1 .. t.text.len - 1])) |u| try self.cat(&.{ "s", u }) else |_| null,
+            else => null,
+        } else null;
+        // Marked, or the symbol i1 would be the integer 1.
+        return self.cat(&.{ tags, if (read == null) "=" else "~", read orelse atomText(f) });
     }
 
     /// A decimal, written without its M, as its digits between the outer zeros
     /// and the place of the point before them: 1, 1.0 and 10e-1 are "m1@1".
-    fn decimalKey(self: *Engine, text: []const u8) Error![]const u8 {
+    /// strict adds the scale, which tells 1.0 from 1.
+    fn decimalKey(self: *Engine, text: []const u8, strict: bool) Error![]const u8 {
         const neg = text[0] == '-';
         const body = if (neg or text[0] == '+') text[1..] else text;
         const e = mem.findAny(u8, body, "eE") orelse body.len;
@@ -1453,9 +1458,10 @@ pub const Engine = struct {
         const dot = mem.findScalar(u8, body[0..e], '.') orelse e;
         const digits = try self.cat(&.{ body[0..dot], body[@min(dot + 1, e)..e] });
         const cut = mem.trimStart(u8, digits, "0");
-        if (cut.len == 0) return "m0";
+        const scale = if (strict) try std.fmt.allocPrint(self.a, "/{d}", .{@as(i64, @intCast(digits.len - dot)) - exp}) else "";
+        if (cut.len == 0) return self.cat(&.{ "m0", scale });
         const point = @as(i64, @intCast(dot)) - @as(i64, @intCast(digits.len - cut.len)) + exp;
-        return std.fmt.allocPrint(self.a, "m{s}{s}@{d}", .{ if (neg) "-" else "", mem.trimEnd(u8, cut, "0"), point });
+        return std.fmt.allocPrint(self.a, "m{s}{s}@{d}{s}", .{ if (neg) "-" else "", mem.trimEnd(u8, cut, "0"), point, scale });
     }
 
     /// A text that forms equal as the reader compares them share: atoms by
@@ -1474,9 +1480,9 @@ pub const Engine = struct {
         const ns = nsOf(f);
         var tags = try self.tagsOf(f);
         if (ns) |n| {
-            // #:db{:x 1} is {:db/x 1}: the prefix is in the keys.
-            const pre = try self.cat(&.{ "#:", n, "\x00" });
-            if (mem.find(u8, tags, pre)) |k| tags = try self.cat(&.{ tags[0..k], tags[k + pre.len ..] });
+            // #:db{:x 1} is {:db/x 1}: the prefix, the last of the tags, is in the keys.
+            const pre = try self.cat(&.{ "#:", n, " " });
+            if (mem.endsWith(u8, tags, pre)) tags = tags[0 .. tags.len - pre.len];
         }
         const in_tag = under_tag or tags.len > 0;
         var parts: std.ArrayList([]const u8) = .empty;

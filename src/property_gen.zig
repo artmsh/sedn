@@ -707,6 +707,8 @@ const Reading = struct {
     tree: *const reader.ast.Ast,
     src: []const u8,
     twice: ?[]const u8 = null,
+    /// Under a tag, where Clojure compares with Java's equals.
+    strict: bool = false,
 
     fn put(r: *Reading, comptime f: []const u8, args: anytype) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(r.a, f, args);
@@ -721,20 +723,26 @@ const Reading = struct {
             .integer => return r.put("i{d}", .{t.integerValue(id)}),
             .big_int => {
                 const s = mem.trimStart(u8, t.bigIntValue(id), "+");
-                return r.put("i{s}", .{if (mem.eql(u8, s, "-0")) "0" else s});
+                return r.put("{s}{s}", .{ if (r.strict) "big" else "i", if (mem.eql(u8, s, "-0")) "0" else s });
             },
             .ratio => return r.put("r{d}:{d}", .{ t.ratioValue(id).numerator, t.ratioValue(id).denominator }),
             .big_decimal => return r.decimal(t.bigDecimalValue(id)),
             .float => {
                 const f = t.floatValue(id);
-                return if (std.math.isNan(f)) "\x01nan" else r.put("f{d}", .{if (f == 0) 0 else f});
+                if (std.math.isNan(f)) return if (r.strict) "fnan" else "\x01nan";
+                return r.put("f{d}", .{if (f == 0 and !r.strict) 0 else f});
             },
             .character => return r.put("c{d}", .{t.characterValue(id)}),
             .string => return r.put("s{s}", .{t.stringValue(id)}),
             .symbol => return r.put("y{s}", .{t.symbolName(id)}),
             .keyword => return r.put("k{s}", .{mem.trimStart(u8, t.keywordValue(id), ":")}),
             .meta => return r.of(t.children(id)[1]),
-            .tagged_literal => return r.put("#{s} {s}", .{ t.symbolName(t.children(id)[0]), try r.of(t.children(id)[1]) }),
+            .tagged_literal => {
+                const was = r.strict;
+                defer r.strict = was;
+                r.strict = true;
+                return r.put("#{s} {s}", .{ t.symbolName(t.children(id)[0]), try r.of(t.children(id)[1]) });
+            },
             .namespaced_map => {
                 const spec = t.symbolName(t.children(id)[0]);
                 return r.coll(t.children(id)[1], if (mem.startsWith(u8, spec, "::")) null else mem.trimStart(u8, spec, ":"));
@@ -752,6 +760,9 @@ const Reading = struct {
         var power = std.fmt.parseInt(i64, it.next() orelse "0", 10) catch return r.put("m{s}", .{text});
         var digits: std.ArrayList(u8) = .empty;
         var past = false;
+        const e = power;
+        const places = if (mem.findScalar(u8, mantissa, '.')) |dot| mantissa.len - dot - 1 else 0;
+        const scale = if (r.strict) try r.put("s{d}", .{@as(i64, @intCast(places)) - e}) else "";
         for (mantissa) |ch| if (ch == '.') {
             past = true;
         } else if (ch != '+' and ch != '-') {
@@ -759,8 +770,8 @@ const Reading = struct {
             power -= @intFromBool(past);
         };
         while (digits.items.len > 0 and digits.items[digits.items.len - 1] == '0') : (power += 1) _ = digits.pop();
-        if (digits.items.len == 0) return "m0";
-        return r.put("m{s}{s}e{d}", .{ if (mantissa[0] == '-') "-" else "", digits.items, power });
+        if (digits.items.len == 0) return r.put("m0{s}", .{scale});
+        return r.put("m{s}{s}e{d}{s}", .{ if (mantissa[0] == '-') "-" else "", digits.items, power, scale });
     }
 
     fn coll(r: *Reading, id: reader.ast.NodeId, ns: ?[]const u8) Allocator.Error![]const u8 {

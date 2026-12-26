@@ -35,7 +35,8 @@ A path finds a key or a set member as it is written: `10` does not find `0xA`, n
 string spelled with an escape, but the entries of a map or a set used as a key may stand in any
 order. Of a key that the document holds twice a path takes the first. What sedn writes is
 compared as the reader compares, where `1`, `+1`, `1N` and `0x1` are one key, `1M` equals `1.0M`
-and `[1]` equals `(1)`. A new key that reads the same as one spelled otherwise is an error, because replacing it
+and `[1]` equals `(1)`; under a tag a number equals only one of its own type, as in Clojure, so `#a 1`
+and `#a 1N` are two. A new key that reads the same as one spelled otherwise is an error, because replacing it
 would be a guess, and a member that the set holds in another spelling is not added again. A write
 into the members of a set keeps one of those that end up equal. Only what the op wrote is
 compared, so a key or a member that was in the document twice passes through.

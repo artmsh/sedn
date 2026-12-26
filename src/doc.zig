@@ -172,6 +172,8 @@ pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
 /// token could make another token of it, both must have it or neither. O(a + b).
 pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
     if (std.mem.eql(u8, a, b)) return true;
+    // It is an error only where a file begins.
+    if (std.mem.startsWith(u8, a, BOM) != std.mem.startsWith(u8, b, BOM)) return false;
     const ta = reader.tape.Tape.build(arena, a) catch return false;
     const tb = reader.tape.Tape.build(arena, b) catch return false;
     if (!std.mem.eql(Tag, ta.tags, tb.tags)) return false;

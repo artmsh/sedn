@@ -572,6 +572,13 @@ test "lenses: review round 4" {
     try t("(update each (put #t ##NaN))", "#{1 2}", "#{#t ##NaN}");
     try t("(update each (put [#t [1 ##NaN]]))", "#{1 2}", "#{[#t [1 ##NaN]]}");
     try t("(update each (put [##NaN]))", "#{1 2}", "#{[##NaN] [##NaN]}");
+    try t("(conj #t nan)", "#{#t ##NaN}", "#{#t ##NaN #t nan}");
+    // Nor is 1.0M there 1M, 1N 1, or -0.0 0.0.
+    try t("(conj #t 1.0M #t 10e-1M #t 0x1 #t [1N])", "#{#t 1M #t 1 #t (1)}", "#{#t 1M #t 1 #t (1) #t 1.0M #t [1N]}");
+    try t("(conj #t 1N #t -0.0)", "#{#t 1 #t 0.0}", "#{#t 1 #t 0.0 #t 1N #t -0.0}");
+    // An atom that reads as itself is not one decoded, nor two tags one with a NUL in its name.
+    try t("(conj i1 f1 sa)", "#{1 1.0 \"a\"}", "#{1 1.0 \"a\" i1 f1 sa}");
+    try t("(assoc-in [#a #b :k] 2)", "{#a\x00#b :k 1}", "{#a\x00#b :k 1 #a #b :k 2}");
 }
 
 test "arithmetic refuses the numbers it cannot do exactly" {
