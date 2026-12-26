@@ -29,24 +29,18 @@
 (def ^:private odd-scalars
   "Spellings of one value side by side: a case uses one of them. A path compares forms as they
   are written (README, Limitations), so a second spelling in the same case would be a limit, not a gap."
-  [["10" "0xA" "012" "+10" "2r1010" "10N"] ["1.25" "125e-2" "1.250"] ["1.5M"] ["1/2" "2/4"] ["-1/3"]
+  [["10" "0xA" "012" "+10" "2r1010" "10N"] ["1.25" "125e-2" "1.250"] ["1.5M" "1.50M"] ["1/2" "2/4"] ["-1/3"]
    ["9223372036854775807"] ["-9223372036854775808"] ["12345678901234567890"] ["1e100" "1.0E100"]
    ["0.1"] ["-2.5"] ["##Inf"] ["##-Inf"] ["100"] ["4611686018427387904"]
    ["\"x\\ny\"" "\"x\ny\""] ["\"q\\\"q\""] ["\"é ☃ 日本\""] ["\"\""] ["\"; no comment\""] ["\"}])\""] ["\"\\\\\""]
    ["\\a"] ["\\newline"] ["\\space"] ["\\{"] ["\\;"] ["\\\""]
-   [":db/host"] [":a.b/c-d"] [":k?"] [":1"] ["db/host"] ["+"] ["->x"] ["a'b"] ["a#"] ["x.y/z"] ["<="]])
-
-(def ^:private rare-scalars
-  "Tokens that clz-reader refuses or splits (README, Limitations): kept to the few cases with
-  *rare*, so that they do not hide anything else."
-  [["été"] [":é"] ["\\é"] ["a:b"] [":a:b"]])
-
-(def ^:dynamic *rare* false)
+   [":db/host"] [":a.b/c-d"] [":k?"] [":1"] ["db/host"] ["+"] ["->x"] ["a'b"] ["a#"] ["x.y/z"] ["<="]
+   ["été"] [":é"] ["\\é"] ["a:b"] [":a:b"] [":http://x.y/z"]])
 
 (defn- scalar []
   (if (chance 0.8)
     (pick plain-scalars)
-    (let [vs (pick (if (and *rare* (chance 0.3)) rare-scalars odd-scalars))]
+    (let [vs (pick odd-scalars)]
       (or (get @*spell* vs)
           (let [s (pick vs)] (swap! *spell* assoc vs s) s)))))
 

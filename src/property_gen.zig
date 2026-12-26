@@ -78,6 +78,7 @@ const spellings = [_][]const []const u8{
     &.{ "340282366920938463463374607431768211456", "0x100000000000000000000000000000000" },
     &.{ "1/2", "2/4" },
     &.{ "1.0", "1e0", "10e-1" },
+    &.{ "1.5M", "1.50M", "15e-1M", "+01.5M" },
     &.{ "0.0", "-0.0" },
     &.{ "##Inf", "1e1000" },
     &.{ "\"a\"", "\"\\u0061\"", "\"\\141\"" },
@@ -169,11 +170,12 @@ pub const Gen = struct {
         if (g.once(12)) v.tag = g.pick([]const u8, &.{ "#t", "#x/y", "#t #u" });
         if (kind == .atom) {
             v.text = g.atom(want);
-            // Only what can carry metadata.
-            if ((v.text[0] == 'a' or v.text[0] == 'b' or v.text[0] == 'd') and g.once(6)) v.meta = "^:m";
+            // Only what can carry metadata: a symbol without a tag.
+            if (v.tag.len == 0 and (v.text[0] == 'a' or v.text[0] == 'b' or v.text[0] == 'd') and g.once(6)) v.meta = "^:m";
             return v;
         }
-        if (g.once(8)) v.meta = g.pick([]const u8, &.{ "^:m", "^{:k [1]}", "^foo", "^\"s\"" });
+        // Nor can a tagged form carry it.
+        if (v.tag.len == 0 and g.once(8)) v.meta = g.pick([]const u8, &.{ "^:m", "^{:k [1]}", "^foo", "^\"s\"" });
         if (kind == .map and v.tag.len == 0 and g.once(4)) {
             v.ns = "db";
             v.tag = "#:db";
@@ -355,7 +357,7 @@ pub const Gen = struct {
             };
             return n;
         }
-        if (g.once(3)) n.meta = "^:other";
+        if (g.once(3) and bare(v)) n.meta = "^:other";
         n.kids = try g.a.dupe(Val, v.kids);
         for (n.kids) |*k| k.* = try g.respell(k.*);
         switch (v.kind) {
@@ -375,7 +377,7 @@ pub const Gen = struct {
     /// v written alike but for layout, metadata and the order of entries.
     pub fn reorder(g: *Gen, v: Val) Allocator.Error!Val {
         var n = v;
-        if (g.once(3) and v.kind != .atom) n.meta = if (v.meta.len > 0) "" else "^:other";
+        if (g.once(3) and v.kind != .atom and bare(v)) n.meta = if (v.meta.len > 0) "" else "^:other";
         n.kids = try g.a.dupe(Val, v.kids);
         for (n.kids) |*k| k.* = try g.reorder(k.*);
         if (v.kind == .map or v.kind == .set) g.shuffle(&n);
@@ -642,6 +644,11 @@ pub const Gen = struct {
     }
 };
 
+/// Whether v has no tag: a #:ns is none.
+fn bare(v: Val) bool {
+    return v.tag.len == 0 or v.ns != null;
+}
+
 /// A key of a #:ns map as it reads outside it, by its text.
 fn unqualified(a: Allocator, ns: []const u8, text: []const u8) Allocator.Error![]const u8 {
     const kw = text[0] == ':';
@@ -665,8 +672,7 @@ fn qualify(a: Allocator, ns: []const u8, m: []const u8) Allocator.Error![]const 
 }
 
 pub const Meaning = struct {
-    /// Equal for two texts when Clojure's = holds for what they read as, a BigDecimal's
-    /// zeros aside.
+    /// Equal for two texts when Clojure's = holds for what they read as.
     text: []const u8,
     /// A key or member that a map or a set holds twice.
     twice: ?[]const u8 = null,
@@ -718,7 +724,7 @@ const Reading = struct {
                 return r.put("i{s}", .{if (mem.eql(u8, s, "-0")) "0" else s});
             },
             .ratio => return r.put("r{d}:{d}", .{ t.ratioValue(id).numerator, t.ratioValue(id).denominator }),
-            .big_decimal => return r.put("m{s}", .{t.bigDecimalValue(id)}),
+            .big_decimal => return r.decimal(t.bigDecimalValue(id)),
             .float => {
                 const f = t.floatValue(id);
                 return if (std.math.isNan(f)) "\x01nan" else r.put("f{d}", .{if (f == 0) 0 else f});
@@ -737,6 +743,24 @@ const Reading = struct {
             .quote, .syntax_quote, .unquote, .unquote_splicing, .deref, .var_quote => return r.put("\x01{t} {s}", .{ n.tag, try r.of(t.children(id)[0]) }),
             else => return r.put("\x01{s}", .{r.src[n.span.start..n.span.end]}),
         }
+    }
+
+    /// A decimal as an integer without zeros at its end, times a power of ten.
+    fn decimal(r: *Reading, text: []const u8) Allocator.Error![]const u8 {
+        var it = mem.splitAny(u8, text, "eE");
+        const mantissa = it.first();
+        var power = std.fmt.parseInt(i64, it.next() orelse "0", 10) catch return r.put("m{s}", .{text});
+        var digits: std.ArrayList(u8) = .empty;
+        var past = false;
+        for (mantissa) |ch| if (ch == '.') {
+            past = true;
+        } else if (ch != '+' and ch != '-') {
+            if (ch != '0' or digits.items.len > 0) try digits.append(r.a, ch);
+            power -= @intFromBool(past);
+        };
+        while (digits.items.len > 0 and digits.items[digits.items.len - 1] == '0') : (power += 1) _ = digits.pop();
+        if (digits.items.len == 0) return "m0";
+        return r.put("m{s}{s}e{d}", .{ if (mantissa[0] == '-') "-" else "", digits.items, power });
     }
 
     fn coll(r: *Reading, id: reader.ast.NodeId, ns: ?[]const u8) Allocator.Error![]const u8 {

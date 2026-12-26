@@ -122,7 +122,7 @@ run --check quote.edn; eq "--check quotes an open string to the line end" 'quote
 run "$put" quote.edn; eq "an edit does too" 'sedn: quote.edn:1:5: unexpected "b' "$err"
 long=$(printf 'é%.0s' {1..200}); printf '{"%s" 1 "%s" 2}' "$long" "$long" >long.edn
 run --check long.edn; eq "a long key is cut after 60 characters" 'long.edn:1:407: Duplicate key: "'"$(printf 'é%.0s' {1..59})"'...' "$err"
-printf '[é]' >e.edn; run --check e.edn; eq "a character is quoted whole" 'e.edn:1:2: unexpected é' "$err"
+printf '[é/]' >e.edn; run --check e.edn; eq "a name is quoted whole" 'e.edn:1:2: Invalid token: é/' "$err"
 
 # --- what goes to stdout
 printf '{:a 1}\n' >a.edn

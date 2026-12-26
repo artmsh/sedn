@@ -10,8 +10,8 @@ cd "$dir" || exit 2
 # C is what clojure.edn/read makes of it until the end of the text (Clojure
 # 1.12.8, unknown tags kept): + it reads, - it throws. S is what --check does:
 #   the same as C, or
-#   x  refused on purpose: a quote is a symbol character to clojure.edn
-#   the other sign: clz-reader differs there (dk 2198, 2199 and 2201 say how)
+#   x  refused on purpose: a quote and a byte order mark are letters to clojure.edn
+#   the other sign: clz-reader differs there (its docs/features.md says how)
 # When clz-reader learns to read such a snippet, its S here must follow.
 n=0; mkdir table; files=()
 clj=(); sed_=(); text=()
@@ -32,7 +32,7 @@ for ((i = 1; i <= n; i++)); do
   elif [ "${sed_[i]}" == "${clj[i]}" ]; then agree=$((agree + 1))
   elif [ "${sed_[i]}" != x ]; then known=$((known + 1)); fi
 done
-echo "note $known snippets are read otherwise than by Clojure (dk 2198, 2199, 2201)"
+echo "note $known snippets are read otherwise than by Clojure"
 eq "--check of the whole table: exit 1" 1 $rc
 eq "--check and clojure.edn agree on the other snippets" yes "$([ $agree -gt 380 ] && [ $fails == 0 ] && echo yes || echo "$agree of $n")"
 
@@ -83,8 +83,10 @@ an odd map elsewhere|{:z {:q} :a 1}|0::{:z {:q} :a 1 :n 1}
 a repeated key|{:a 1 :a 2}|0::{:a 1 :a 2 :n 1}
 a stray closer|{:a 1}}|2:sedn: d.edn:1:7: unexpected }:{:a 1}}
 a bracket left open|{:a [1}|2:sedn: d.edn:1:7: unexpected }:{:a [1}
-a character it cannot read|{:a é}|2:sedn: d.edn:1:5: unexpected é:{:a é}
-a BOM|\xef\xbb\xbf{}|2:sedn: d.edn:1:1: unexpected ﻿:﻿{}
+a name outside ASCII|{:a é}|0::{:a é :n 1}
+a name that is none|{:a b/}|0::{:a b/ :n 1}
+a # before nothing|{:a # }|2:sedn: d.edn:1:5: unexpected #:{:a # }
+a BOM|\xef\xbb\xbf{}|2:sedn: d.edn:1:1: a byte order mark:﻿{}
 a tag without a form|{:a #b}|2:sedn: d.edn:1:7: unexpected }:{:a #b}
 END
 

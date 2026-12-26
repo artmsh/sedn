@@ -34,8 +34,8 @@ collection is missing, a selector is a key like any other: `(assoc-in [:hooks {:
 A path finds a key or a set member as it is written: `10` does not find `0xA`, nor `"a"` the same
 string spelled with an escape, but the entries of a map or a set used as a key may stand in any
 order. Of a key that the document holds twice a path takes the first. What sedn writes is
-compared as the reader compares, where `1`, `+1`, `1N` and `0x1` are one key and `[1]` equals
-`(1)`. A new key that reads the same as one spelled otherwise is an error, because replacing it
+compared as the reader compares, where `1`, `+1`, `1N` and `0x1` are one key, `1M` equals `1.0M`
+and `[1]` equals `(1)`. A new key that reads the same as one spelled otherwise is an error, because replacing it
 would be a guess, and a member that the set holds in another spelling is not added again. A write
 into the members of a set keeps one of those that end up equal. Only what the op wrote is
 compared, so a key or a member that was in the document twice passes through.
@@ -234,11 +234,10 @@ It does not see edits made from the shell (`sed -i`, a redirect).
 - `--check`, and so the hook, refuses more than 512 levels of nesting. A member or key nested deeper
   cannot be compared with others, so writing one into a set or as a key of a map is an error; one
   that was there is left alone.
-- An op is refused in a collection that holds text clz-reader does not divide as Clojure does: a
-  symbol, keyword or tag with a colon inside (`:http://x.y/z`, `test:jvm`), a character with a
-  comment, a string, another character or metadata right after it (`\a;why`, `\a\b`), or a number with
-  a `#` right after it (`1#{2}`). Elsewhere in the file such text stays as it is. Other forms may
-  touch: `a\b`, `1[2]` and `"x"y` are two forms each.
+- An op is refused in a collection that holds a `##` or `#:` with a blank after it (`## Inf`), or an
+  atom that EDN and Clojure divide differently: `a@b` is one symbol to `clojure.edn` and two forms to
+  Clojure, and `1'b` is no number. Elsewhere in the file such text stays as it is. Other forms may
+  touch: `a\b`, `1[2]`, `1#{2}` and `"x"y` are two forms each.
 - A comment ends at a line feed, not at a carriage return alone.
 
 ## How it works

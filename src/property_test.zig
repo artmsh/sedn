@@ -825,8 +825,8 @@ test "property: no text, program or tool call makes sedn crash or hang" {
             if (e.runText("(identity)", src)) |out| {
                 try g.eq("a byte changed", src, out);
             } else |err| if (read and sedn.doc.describe(g.a, src, false) == null) {
-                // The guide's Limits: touching atoms that the lexer divides wrongly, as in a:b.
-                if (mem.find(u8, e.msg, " apart wrongly, so sedn cannot work in what holds it") == null) return g.no("{t} on a text that parses: {s}", .{ err, e.msg });
+                // The guide's Limits: atoms that touch as in a@b, and a blank as in ## Inf.
+                if (mem.find(u8, e.msg, "sedn cannot work in what holds it") == null) return g.no("{t} on a text that parses: {s}", .{ err, e.msg });
             }
             const good = sedn.doc.describe(g.a, src, true) == null;
             if (e.runText(program, src)) |out| {

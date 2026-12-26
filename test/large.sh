@@ -68,7 +68,7 @@ a stray closer in the middle||)\n||60001:1: unexpected )
 a stray closer at the end|||}|120001:1: unexpected }
 a bracket never closed|||[1|120001:3: unterminated collection
 the wrong closer, far away|[||}|120001:1: unexpected }
-a character it cannot read||[1 é]\n||60001:4: unexpected é
+a # before nothing||[1 # ]\n||60001:4: unexpected #
 a string never closed||"x\n||120001:7: unexpected "} ; c
 END
 

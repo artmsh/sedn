@@ -77,20 +77,15 @@
 
 (defn- short [x] (let [s (if (string? x) x (pr-str x))] (if (< 400 (count s)) (str (subs s 0 400) "...") s)))
 
-(def limits "How often a documented limit excused a run, by the limit." (atom {}))
-(defn excuse! [limit] (swap! limits update limit (fnil inc 0)) nil)
-
 (defn- judge-run
   "Failures of one run against the model's outcome m; text is the document and the program.
   [[class expected seen]...]"
   [m r text]
-  (let [{:keys [exit out err]} r vs (when (= 0 exit) (strict out)) limit (e/reader-limit text)]
+  (let [{:keys [exit out err]} r vs (when (= 0 exit) (strict out))]
     (cond
       (not (contains? #{0 1 2} exit)) [[:crash "exit 0, 1 or 2" (str exit " " err)]]
       (and (= 2 exit) (or (not= "" out) (= "" err))) [[:error-output "a message on stderr and nothing on stdout" (str out err)]]
       (and (= 0 exit) (nil? vs)) [[:invalid-output "EDN that clojure.edn reads" out]]
-      ;; a text that clz-reader may read otherwise: refused, or the right answer
-      (and (= 2 exit) limit (not= :error (:status m))) (excuse! limit)
       :else
       (case (:status m)
         :unsaid nil
@@ -204,8 +199,7 @@
             (add i fs)
             (cond
               (= 0 (:exit r)) (recur (:out r) more (inc i))
-              (and (= 2 (:exit r)) (= 0 (:exit whole)) (not-any? selects? ops) (not= :unsaid (:status m1))
-                   (not (e/reader-limit (str doc "\n" prog))))
+              (and (= 2 (:exit r)) (= 0 (:exit whole)) (not-any? selects? ops) (not= :unsaid (:status m1)))
               (add :steps [[:steps-differ (str "exit 2 at op " i) (:out whole)]])))))
       @out))))
 
@@ -284,7 +278,7 @@
 (defn make-case [seed i]
   (let [r (Random. (+ (* (long seed) 1000003) (long i)))]
     (.nextInt r)
-    (binding [gen/*r* r gen/*note* (atom 0) gen/*spell* (atom {}) gen/*rare* (< (.nextDouble r) 0.04)]
+    (binding [gen/*r* r gen/*note* (atom 0) gen/*spell* (atom {})]
       (let [doc (gen/document)
             next-doc (fn [s o]
                        (let [m (binding [model/*seen* nil model/*spelled* (e/spelled (str s "\n" o))] (predict (e/values s) (read-ops o nil nil) ""))]
@@ -295,15 +289,15 @@
             twins (when (< (.nextDouble r) 0.03) [(gen/twin) (gen/twin)])
             broken (if (< (.nextDouble r) 0.05) (gen/twin-keys) (gen/mutate doc))]
         {:doc doc :ops (if o [o] ops) :bind (when o [n t (if (and (str/starts-with? t "\"") (string? (edn/read-string t))) :arg :edn)])
-         :sep sep :broken broken :twins twins :rare gen/*rare*}))))
+         :sep sep :broken broken :twins twins}))))
 
 (defn clojure-only?
-  "clojure.edn reads 'a as a symbol and #: n{} as #:n{}; the EDN format has neither, and the
+  "clojure.edn reads 'a as a symbol, #:'n{} by it and #: n{} as #:n{}; the EDN format has neither, and the
   guide says that --check refuses Clojure-only syntax."
   [s]
   (let [bad? (fn bad? [n] (or (and (= :atom (:t n)) (= \' (.charAt ^String s (:s n))))
                               (some bad? (concat (:items n) (keep n [:form :meta])))))]
-    (or (re-find #"#\^|#_[\s,]*#_[\s,]*'" (str/replace s #"(?s)\"(\\.|[^\"\\])*\"" "\"\""))
+    (or (re-find #"#:'|#_[\s,]*#_[\s,]*'" (str/replace s #"(?s)\"(\\.|[^\"\\])*\"" "\"\""))
         (try (bad? (e/parse s)) (catch Exception ex (= "a map is missing" (ex-message ex)))))))
 
 (defn- reason
@@ -341,23 +335,6 @@
               (< 1 n) (recur s (quot n 2) 0)
               :else [(assoc c :broken s) (fails? s)])))))
 
-(defn- limit-of
-  "The limit behind the verdict on s, the shortest text that shows it: one that README names or
-  that is filed with clz-reader, or nil."
-  [s f]
-  (let [c (:class f) [verdict why] (if (vector? c) c [c nil]) why (str why)]
-    (cond
-      (and (= [:check-accepts "Duplicate key"] c) (e/missed-twins? s)) :keys-equal-in-another-spelling
-      (and (= [:check-accepts "Duplicate key"] c) (str/includes? s "#:")) :a-key-with-and-without-the-namespace-of-its-map
-      (and (= [:check-accepts "Duplicate key"] c) (re-find #"#[a-z]" s)) :equal-keys-under-a-tag
-      (and (= :check-refuses verdict) (re-find #"##[\s,]" s)) :a-blank-after-##
-      (e/reader-limit s) (e/reader-limit s)
-      (re-find #"\r(?!\n)" s) :a-lone-carriage-return
-      (and (= :check-accepts verdict) (re-find #"^(Metadata|No dispatch macro for: |Invalid token|Reader tag must|Namespaced map must|Unknown symbolic)" why))
-      :metadata-tags-and-prefixes-that-clojure-refuses
-      (and (= :check-accepts verdict) (str/starts-with? why "Invalid number") (re-find #"#:\d" s)) :metadata-tags-and-prefixes-that-clojure-refuses
-      (and (#{:check-refuses :edit-refuses} verdict) (re-find #"\d\.?#" s)) :a-hash-inside-a-number)))
-
 (defn judge-twins
   "Writes a key or a member beside one that the reader may call the same: the result reads, or
   the op is refused. Which of the two is not compared here."
@@ -370,22 +347,26 @@
                :when (and (strict doc) (not (or (= 2 (:exit r)) (and (= 0 (:exit r)) (strict (:out r))))))]
            {:class :twin :at :twins :want "EDN that clojure.edn reads, or exit 2" :got (:out r) :c {:doc doc :ops [op]}}))))
 
+(defn- lone-return?
+  "Whether s has a carriage return without a line feed: it ends a comment for Clojure and not for
+  sedn (docs/GUIDE.md, Limits)."
+  [s]
+  (re-find #"\r(?!\n)" s))
+
 (defn judge-verdict
-  "Whether --check reads s as clojure.edn does: (), (:limit) or failures."
+  "Whether --check reads s as clojure.edn does: () or failures."
   [s]
   (binding [*cache* (atom {})]
     (doall (for [f (judge-text {:broken s :ops nil}) :when (vector? (:class f))
-                 :let [[c2 f2] (shrink-broken {:broken s} f)]]
-             (if-let [l (limit-of (:broken c2) f2)] (do (excuse! l) :limit) (assoc f2 :c c2 :name (attribute {:doc (:broken c2)} f2)))))))
+                 :let [[c2 f2] (shrink-broken {:broken s} f)] :when (not (lone-return? (:broken c2)))]
+             (assoc f2 :c c2 :name (attribute {:doc (:broken c2)} f2))))))
 
 (defn judge-broken
-  "The failures on a document with a few characters changed, each with the shortest text. Those a
-  limit explains are counted and left out."
+  "The failures on a document with a few characters changed, each with the shortest text."
   [c]
   (binding [*cache* (atom {})]
     (vec (keep (fn [f]
                  (let [[c2 f2] (shrink-broken c f)]
-                   (if-let [l (limit-of (:broken c2) f2)]
-                     (excuse! l)
+                   (when-not (lone-return? (:broken c2))
                      (assoc f2 :c (assoc c2 :ops (when (= (:broken c2) (:broken c)) (:ops c))) :name (attribute {:doc (:broken c2)} f2)))))
                (judge-text c)))))

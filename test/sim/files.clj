@@ -384,7 +384,7 @@
                 ;; where --check itself reads a text otherwise than clojure.edn, that is what is judged
                 checks (when (and (seq fails) texts (not broken-json)) (doall (mapcat docs/judge-verdict texts)))]
             {:seen {[:hook (if broken-json "broken JSON" (str tool ", " (name want) " expected"))] 1 [:hook-file there] 1}
-             :fails (if (seq checks) (remove #{:limit} checks) fails)}))))))
+             :fails (or (seq checks) fails)}))))))
 
 (defn one-offs
   "The situations that are run once, as thunks. The form for the gate is small."

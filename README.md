@@ -166,17 +166,13 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
 - Arithmetic is on decimal integers that fit 64 bits, and finite floats; any other number is an
   error. `sort` puts those first, by value, and orders ratios and all other numbers by their text.
 - A path has at most 512 segments.
-- What is valid EDN is decided by clz-reader, which differs from Clojure in places. It rejects
-  symbols, keywords, tags and character literals outside ASCII (`:café`; strings and comments may hold
-  any character), so an edit refuses a file that holds one (a character aside), and the hook lets only
-  its comments and whitespace change. It rejects a blank after `##` (`## Inf`). It splits a symbol or
-  keyword at an inner colon, so `--check` finds an odd map in `{test:jvm 1}`, runs a character on over
-  a comment (`\a;why`) and a number over a `#` (`1#{2}`); an op refuses to work in a collection that
-  holds such a token and leaves it as it is elsewhere. `--check` misses some duplicates: `1` beside
-  `1N`, `[1]` beside `(1)`, two maps or sets with the same members in another order, a tagged key held
-  twice (`{#a 1 1 #a 1 2}`), and a key of a `#:ns` map held with and without its namespace
-  (`#:db{:a 1 :db/a 2}`). A write of one of the two finds those, but takes `1.5M` and `1.50M` for two
-  keys, unlike Clojure.
+- What is valid EDN is decided by clz-reader, which reads as Clojure 1.12.8 does but for rare cases:
+  a digit outside ASCII begins a symbol (`٣`), half of a surrogate pair is refused (`"\ud83d"`), what
+  `#inst` and `#uuid` hold is not looked at, and `#{##NaN ##NaN}` is no duplicate.
+- sedn refuses two things that `clojure.edn` takes for part of a name: a quote (`'x`) and a byte order
+  mark.
+- An op refuses to work in a collection with a blank after `##` (`## Inf`), or with an atom that EDN
+  and Clojure divide differently (`a@b`, `1'b`). Elsewhere in the file such text stays as it is.
 
 ## Development
 

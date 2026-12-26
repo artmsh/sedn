@@ -169,26 +169,6 @@
                 :else x)]
      (if-let [m (own-meta x)] [:meta (into {} (map (fn [[k v]] [(canon k) (canon v)])) m) body] body))))
 
-(defn- reader-key
-  "x as clz-reader compares keys: an integer with N, a decimal of another scale, a list beside a
-  vector, and maps and sets in another order are other keys (README, Limitations)."
-  [x]
-  (cond (map? x) [:map (mapv (fn [[k v]] [(reader-key k) (reader-key v)]) x)]
-        (set? x) [:set (mapv reader-key x)]
-        (vector? x) [:vec (mapv reader-key x)]
-        (sequential? x) [:list (mapv reader-key x)]
-        (tagged-literal? x) [:tagged (:tag x) (reader-key (:form x))]
-        :else (canon x)))
-
-(defn missed-twins?
-  "Whether s is EDN but for keys or members that are equal, all of them pairs clz-reader is known
-  to miss."
-  [s]
-  (let [found (atom [])]
-    (and (try (binding [*twice* found] (values s) true) (catch clojure.lang.ExceptionInfo _ false))
-         (seq @found)
-         (every? #(apply distinct? (map reader-key %)) @found))))
-
 ;; --- tokens of a text that may not be EDN
 
 (defn lexemes
@@ -215,23 +195,7 @@
 (defn unclean?
   "Whether a text cannot be cut into tokens with certainty."
   [s]
-  (boolean (or (re-find #"\r(?!\n)" s) (some #(or (= :open (:k %)) (and (= :char (:k %)) (#{\; \" \\ \^} (:next %)))) (lexemes s)))))
-
-(defn reader-limit
-  "Why clz-reader may read s otherwise than clojure.edn, by a limit that README names or that is
-  filed there, or nil: a colon inside a token, a token that is not ASCII, a character literal that
-  runs into what follows it or touches what stands before it."
-  [s]
-  (let [colon? (fn [^String t] (str/includes? (subs t (min (count t) (if (str/starts-with? t "#:") 2 1))) ":"))]
-    (some (fn [{:keys [k t next]}]
-            (case k
-              :atom (cond (re-find #"[^\x00-\x7f]" t) :a-token-outside-ASCII
-                          (colon? t) :a-colon-inside-a-token
-                          (= \\ next) :a-character-that-touches-a-token)
-              :char (cond (re-find #"[^\x00-\x7f]" t) :a-token-outside-ASCII
-                          (#{\; \" \\ \^} next) :a-character-that-runs-on)
-              nil))
-          (lexemes s))))
+  (boolean (or (re-find #"\r(?!\n)" s) (some #(= :open (:k %)) (lexemes s)))))
 
 (defn spelled
   "The numbers of s that are not written as Clojure prints them, by value: {10 0xA, 11 +11}."

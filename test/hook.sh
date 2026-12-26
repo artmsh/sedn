@@ -63,9 +63,9 @@ call "curly quotes across a CRLF" deny '{:a "“b\r\nc”"}\r\n' Edit '{"old_str
 call "only the text with straight quotes changes tokens" deny '{:a "it’s" :b 1}\n' Edit '{"old_string":"it'"'"'s\" :b","new_string":"it'"'"'s\"  :b"}'
 call "only the text with curly quotes breaks" deny '{:a “x”}\n' Edit '{"old_string":"\"x\"","new_string":"\"y\""}'
 # shellcheck disable=SC1112 # the curly quote is the point
-call "a quote after a bracket opens" deny '{:a (‘x)}\n' Edit '{"old_string":"('"'"'x","new_string":"('"'"'y"}'
+call "a quote after a bracket opens" deny '{:a (‘x)}\n' Edit '{"old_string":"('"'"'x","new_string":"(\" ('"'"'y"}'
 # shellcheck disable=SC1112 # the curly quote is the point
-has "the opening quote is the one at fault" 'unexpected ‘)'
+has "the quote is the opening one" 'unexpected " (‘y)}'
 
 # --- an empty old_string writes the file
 for body in - '' '\n' ' \r\n\t' '\xc2\xa0\xe2\x80\xa8'; do
@@ -88,11 +88,17 @@ call "MultiEdit, the edits cancel out" allow '{:a 1}\n' MultiEdit '{"edits":[{"o
 call "MultiEdit, broken in between and whole at the end" allow '{:a 1}\n' MultiEdit '{"edits":[{"old_string":"1}","new_string":"1"},{"old_string":"{:a 1","new_string":"{:a 1}"}]}'
 
 # --- the reason is a string of whole characters
-for text in '[1 2]' '{:a “x”}' '{:a —}' '[1 😀]' '[é]' '{:café 1}' '[1é]' '[1　2]'; do
+u='\u'
+for text in '[1 2]' '{:a “x”:}' '{:a —: 1}' '[1😀]' '[é/]' '{:café/ 1}' '[1é]' '{1　}'; do
   call "Write of $text" deny - Write "$(jq -cn --arg c "$text" '{content:$c}')"
 done
-call "Write of [1 é]" deny - Write '{"content":"[1 é]"}'
-has "the character at fault is quoted whole" 'unexpected é)'
+call "Write of [1 é/]" deny - Write '{"content":"[1 é/]"}'
+has "the name at fault is quoted whole" 'Invalid token: é/)'
+for text in '{:a “x”}' '{:a —}' '[1 😀]' '[é]' '{:café 1}' '[1　2]' '[a:b :http://x.y/z]'; do
+  call "Write of $text, which is EDN" allow - Write "$(jq -cn --arg c "$text" '{content:$c}')"
+done
+call "Write of a byte order mark" deny - Write "{\"content\":\"${u}feff{}\"}"
+has "it is named" '1:1: a byte order mark)'
 call "a file that is not UTF-8" deny '{:caf\xe9 1 :b 1}\n' Edit '{"old_string":":b 1","new_string":":b 2"}'
 
 # --- a message quotes little of the document
@@ -112,7 +118,7 @@ call "token, file with an open bracket" deny ';; c\n{:a [1}\n' Edit '{"old_strin
 call "text inside an open string" deny '{:a "x ; c\n}\n' Edit '{"old_string":"; c","new_string":"; d"}'
 call "a token becomes a comment" deny "[1 'x\n 2]\n" Edit '{"old_string":" 2]","new_string":" ;2]"}'
 call "a comment becomes a token" deny "['x ;1\n]\n" Edit '{"old_string":";1","new_string":"1"}'
-call "a #! comment beside a character the lexer rejects" deny '[é #!a\n 1]\n' Edit '{"old_string":"#!a","new_string":"#!b"}'
+call "a #! comment beside a symbol" deny '[é #!a\n 1]\n' Edit '{"old_string":"#!a","new_string":"#!b"}'
 call "a space splits a non-ASCII symbol" deny '[aé]\n' Edit '{"old_string":"aé","new_string":"a é"}'
 call "a blank after a #_ inside a non-ASCII symbol" deny '[é#_x 1]\n' Edit '{"old_string":"#_x","new_string":"#_ x"}'
 call "and one taken away there" deny '[é#_ x 1]\n' Edit '{"old_string":"#_ x","new_string":"#_x"}'
@@ -120,10 +126,10 @@ call "a blank after a #_ of its own beside one" allow '[é #_x 1]\n' Edit '{"old
 call "a space splits a symbol with a colon" deny '[test:jvm 1]\n' Edit '{"old_string":"test:jvm","new_string":"test :jvm"}'
 call "a no-break space is not whitespace" deny '[é 1]\n' Edit '{"old_string":"é 1","new_string":"é 1"}'
 
-# --- a character literal ends at ; " \ and ^, and a number at #, though the lexer reads on
+# --- a character literal ends at ; " \ and ^, and a number at #
 call "a blank for the comma that was a character" deny '[\\a\\, 1]\n' Edit '{"old_string":", 1","new_string":"  1"}'
 call "a blank before the bracket that was a character" deny '[\\a\\] 1]\n' Edit '{"old_string":"] 1","new_string":" ] 1"}'
-call "a blank after a character under metadata" deny '[\\a^ 1 2]\n' Edit '{"old_string":"^ 1","new_string":"^  1"}'
+call "a blank after a ^ that follows a character" allow '[\\a^ b 2]\n' Edit '{"old_string":"^ b","new_string":"^  b"}'
 call "a blank between a number with a hash and a bracket" deny '[1#{2} 3]\n' Edit '{"old_string":"#{","new_string":"# {"}'
 call "an entry moves into the comment after a character" deny '{:k \\a;d\n :b 1}\n' Edit '{"old_string":"d\n :b 1","new_string":"d :b 1\n"}'
 call "the same for a named character" deny '[\\space;d\n 1]\n' Edit '{"old_string":"d\n 1","new_string":"d 1\n"}'
@@ -134,12 +140,12 @@ call "a Write that changes nothing in such a file" allow '[\\a;d\n 1]\n' Write '
 call "a comment after a character and a blank may change" allow '[\\; ;d\n 1]\n' Edit '{"old_string":";d","new_string":";e"}'
 
 # --- a prefix reads the same with and without a blank after it, and so does what a character ends
-for pair in '[k \\{]|[k\\{]' '[1 \\b :a \\c nil \\d]|[1\\b :a\\c nil\\d]' '#t \\a|#t\\a' '#_ foo 1|#_foo 1' '[#_ :a]|[#_:a]' '^ :a {}|^:a {}' '#_ #_ 1 2|#_#_ 1 2' '#_ ^ :a b 1|#_^:a b 1' '#_ ;c\n1 2|#_1 2'; do
+for pair in '[k \\{]|[k\\{]' '[1 \\b :a \\c nil \\d]|[1\\b :a\\c nil\\d]' '#t \\a|#t\\a' '#_ foo 1|#_foo 1' '[#_ :a]|[#_:a]' '^ :a {}|^:a {}' '#_ #_ 1 2|#_#_ 1 2' '#_ ^ :a b 1|#_^:a b 1' '#_ ;c\n1 2|#_1 2' '[a ^:b c]|[a^:b c]' '[é {:ü 1}]|[é{:ü 1}]'; do
   a=${pair%|*} b=${pair#*|}
   call "$a to $b" allow "$a" Write "$(printf '%b' "$b" | jq -Rs '{content:.}')"
   call "$b to $a" allow "$b" Write "$(printf '%b' "$a" | jq -Rs '{content:.}')"
 done
-for pair in '[1 #_a]|[1#_a]' '[a ^:b c]|[a^:b c]' "' x|'x" '#a b|# a b'; do
+for pair in '[1 #_a]|[1#_a]' "' x|'x" '[a @b]|[a@b]' "[1 'b]|[1'b]" '[## Inf]|[##Inf]' '#a b|# a b'; do
   call "${pair%|*} to ${pair#*|}" deny "${pair%|*}" Write "$(jq -cn --arg c "${pair#*|}" '{content:$c}')"
 done
 
@@ -187,7 +193,6 @@ out=$(jq -cn --arg p "$dir/slow.edn" --arg o "${old}1" '{tool_name: "Edit", tool
 eq "hook: a long text that nearly matches everywhere" 0: "$?:$out"
 
 # --- JSON as it may come
-u='\u'
 call "escapes in the input" deny '{:a "é"}\n' Edit "{\"old_string\":\"${u}00e9\",\"new_string\":\"${u}00e8\"}"
 call "a surrogate pair in the input" deny '{:a "😀"}\n' Edit "{\"old_string\":\"${u}d83d${u}de00\",\"new_string\":\"x\"}"
 deep=$(printf '%10000s' ''); deep=${deep// /[}1${deep// /]}

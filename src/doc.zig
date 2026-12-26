@@ -37,9 +37,10 @@ pub const Doc = struct {
     pub const Error = error{ OutOfMemory, Syntax };
 
     /// Lexes `src` and pairs its brackets, both in `arena`. `error.Syntax` for
-    /// unbalanced brackets or a token the lexer rejects (`describe` says where).
-    /// O(src) time and O(tokens) space.
+    /// unbalanced brackets, a token the lexer rejects or a byte order mark
+    /// (`describe` says where). O(src) time and O(tokens) space.
     pub fn init(arena: Allocator, src: []const u8) Error!Doc {
+        if (std.mem.startsWith(u8, src, BOM)) return error.Syntax;
         // Transient state of the parallel paths needs an allocator that frees.
         const scratch = std.heap.page_allocator;
         const p = if (src.len >= PAR_BYTES) workers() else null;
@@ -94,6 +95,9 @@ pub const Doc = struct {
     }
 };
 
+/// To Clojure it is a letter: a file that begins with it reads as one symbol, whatever follows.
+const BOM = "\xef\xbb\xbf";
+
 /// How many characters of a document a message quotes at most.
 const QUOTED: usize = 60;
 
@@ -123,16 +127,6 @@ pub fn quote(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return if (it.i == s.len) s else std.mem.concat(arena, u8, &.{ s[0..it.i], "..." });
 }
 
-/// `part`, a slice of `src`, extended to the end of the character it ends in: the
-/// lexer rejects a character outside ASCII by its first byte.
-fn wholeChar(src: []const u8, part: []const u8) []const u8 {
-    const from = @intFromPtr(part.ptr) -% @intFromPtr(src.ptr);
-    if (part.len == 0 or from > src.len or part.len > src.len - from) return part;
-    var end = from + part.len;
-    while (end < src.len and src[end] & 0xc0 == 0x80) end += 1;
-    return src[from..end];
-}
-
 /// True when nothing but discarded forms follows token `from`.
 pub fn atEnd(d: *const Doc, from: u32) error{Syntax}!bool {
     var i = from;
@@ -145,6 +139,7 @@ pub fn atEnd(d: *const Doc, from: u32) error{Syntax}!bool {
 /// otherwise as Clojure source, which is what a document that is merely passed
 /// through may hold. O(src); allocates the tree in `arena`.
 pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
+    if (std.mem.startsWith(u8, src, BOM)) return "1:1: a byte order mark";
     const P = reader.parser;
     var p = P.Parser.init(arena, src, .{
         .dialect = if (strict) .edn else .source,
@@ -156,7 +151,7 @@ pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
     }) catch |e| return @errorName(e);
     _ = p.parseAllAst() catch |e| {
         var d = p.diag orelse return @errorName(e);
-        d.lexeme = quote(arena, wholeChar(src, d.lexeme)) catch return "out of memory";
+        d.lexeme = quote(arena, d.lexeme) catch return "out of memory";
         var aw: std.Io.Writer.Allocating = .init(arena);
         aw.writer.print("{d}:{d}: ", .{ d.line, d.col }) catch return "out of memory";
         if (d.msg != null) {
@@ -174,8 +169,7 @@ pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
 /// True when `a` and `b` hold the same tokens in the same order, whatever the
 /// whitespace and comments between them. Holds for texts the lexer rejects parts
 /// of as well: those parts are compared as tokens, and where whitespace beside a
-/// token could make another token of it, both must have it or neither. False when
-/// in doubt, so also with a token the lexer reads wrongly. O(a + b).
+/// token could make another token of it, both must have it or neither. O(a + b).
 pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
     if (std.mem.eql(u8, a, b)) return true;
     const ta = reader.tape.Tape.build(arena, a) catch return false;
@@ -183,28 +177,15 @@ pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
     if (!std.mem.eql(Tag, ta.tags, tb.tags)) return false;
     for (ta.tags, 0..) |tag, i| {
         if (!std.mem.eql(u8, a[ta.starts[i]..ta.ends[i]], b[tb.starts[i]..tb.ends[i]])) return false;
-        if (overruns(tag, a[ta.starts[i]..ta.ends[i]])) return false;
-        if (i == 0 or tag == .eof) continue;
-        // é#_x is one symbol to Clojure: this #_ discards nothing.
-        if (tag == .hash_discard and ta.tags[i - 1] == .err and ta.starts[i] == ta.ends[i - 1]) return false;
-        if (!joins(ta.tags[i - 1], tag)) continue;
+        if (i == 0 or tag == .eof or !joins(ta.tags[i - 1], tag)) continue;
         if ((ta.starts[i] == ta.ends[i - 1]) != (tb.starts[i] == tb.ends[i - 1])) return false;
     }
     return true;
 }
 
-/// Whether an atom holds text that clojure.edn reads as the next form, or as a
-/// comment: a character ends at a ; " \ or ^, a number at a #.
-pub fn overruns(tag: Tag, text: []const u8) bool {
-    return switch (tag) {
-        .character => text.len > 2 and std.mem.findAny(u8, text[2..], ";\"\\^") != null,
-        .integer, .float => text[0] != '#' and std.mem.findScalar(u8, text, '#') != null,
-        else => false,
-    };
-}
-
 /// Whether `next` right after `tag` can read otherwise than with a space between
-/// them: `test:jvm` is one symbol, though the lexer makes two tokens of it.
+/// them. The lexer divides as Clojure does; to clojure.edn 'x and a@b are one
+/// symbol, and 1'b is no number.
 fn joins(tag: Tag, next: Tag) bool {
     if (tag == .err or next == .err) return true;
     switch (tag) {
@@ -214,8 +195,8 @@ fn joins(tag: Tag, next: Tag) bool {
         else => {},
     }
     return switch (next) {
-        // A backslash ends an atom, so it starts the next form.
-        .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .string, .character => false,
+        // These end an atom, so they start the next form.
+        .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .string, .character, .meta => false,
         else => true,
     };
 }

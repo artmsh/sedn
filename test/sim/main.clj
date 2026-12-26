@@ -155,7 +155,6 @@
           (table "functions" (group :fn))
           (table "lenses" (group :lens))
           (table "not compared, the docs do not say" (group :unsaid))
-          (table "excused by a documented limit of clz-reader" @docs/limits)
           (table "files" (into {} (keep (fn [[[a b] v]] (when (#{:kind :files :file :check :kill :stale :writers :no-room :disk} a) [(str (name a) ": " (if (keyword? b) (name b) b)) v]))) @seen))
           (table "hook" (merge (group :hook) (group :hook-file))))
         (println)

@@ -476,17 +476,11 @@ fn charOf(f: Form) ?u21 {
     return if (t.tag == .character) charIn(t.text) else null;
 }
 
-/// What the literal text stands for, one outside ASCII too, which clz-reader has no value for.
+/// What the literal text stands for, one of more than 16 bits too, for which Clojure has no character.
 fn charIn(text: []const u8) ?u21 {
     if (reader.parser.decodeCharacter(text)) |ch| return ch;
-    if (text.len < 3 or text[1] < 0x80) return null;
-    const n = std.unicode.utf8ByteSequenceLength(text[1]) catch return null;
-    return if (n == text.len - 1) std.unicode.utf8Decode(text[1..]) catch null else null;
-}
-
-/// Whether the last token of f is a character. A ; right after it would be read as part of it.
-fn endsInChar(f: Form) bool {
-    return f == .src and f.src.doc.tags[f.src.end - 1] == .character;
+    if (text.len != 5) return null;
+    return std.unicode.utf8Decode(text[1..]) catch null;
 }
 
 fn stringBody(f: Form) ?[]const u8 {
@@ -532,14 +526,9 @@ pub const Kids = union(enum) {
     }
 };
 
-/// Whether the lexer ran on over the end of atom i.
-fn overruns(d: *const Doc, i: u32) bool {
-    return doc_mod.overruns(d.tags[i], d.text(i));
-}
-
-/// Whether atom i and the token after it are one atom to clojure.edn, as a:b and
-/// :http://x.y/z are, or nothing it reads, as a@b. It ends an atom where a
-/// character, a string, a bracket or a ^ begins, and so does the lexer.
+/// Whether atom i and the token after it are two forms to Clojure, as whose the
+/// lexer divides them, and to clojure.edn one symbol, as a@b, or a malformed
+/// number, as 1'b and 1%2.
 fn splits(d: *const Doc, i: u32) bool {
     if (d.ends[i] != d.starts[i + 1]) return false;
     switch (d.tags[i]) {
@@ -548,7 +537,16 @@ fn splits(d: *const Doc, i: u32) bool {
     }
     return switch (d.tags[i + 1]) {
         .symbol, .keyword, .auto_keyword, .integer, .float, .kw_nil, .kw_true, .kw_false => true,
-        .deref, .backtick, .unquote, .splice_unquote => true,
+        .quote, .deref, .backtick, .unquote, .splice_unquote => true,
+        else => false,
+    };
+}
+
+/// Whether token i is a ## or #: with a blank before its name, which is then a
+/// token of its own: ## Inf is one form and so is #: a{}, unlike what skip says.
+fn apart(d: *const Doc, i: u32) bool {
+    return switch (d.tags[i]) {
+        .float, .namespaced_map => d.ends[i] - d.starts[i] == 2 and d.src[d.starts[i]] == '#',
         else => false,
     };
 }
@@ -703,11 +701,9 @@ pub const Engine = struct {
             .coll => |c| {
                 try out.add(self.a, c.head);
                 const items = c.items.items;
-                for (items, 0..) |it, i| {
+                for (items) |it| {
                     try out.add(self.a, it.gap);
                     try self.render(it.form, out);
-                    const after = if (i + 1 < items.len) items[i + 1].gap else c.tail;
-                    if (after.len > 0 and after[0] == ';' and endsInChar(it.form)) try out.add(self.a, " ");
                 }
                 try out.add(self.a, c.tail);
                 try out.add(self.a, c.close);
@@ -747,15 +743,14 @@ pub const Engine = struct {
     }
 
     /// The token after the form at token i, a child of a collection the op reads.
-    /// Fails when the lexer cut an atom of it wrong, for then this collection has
+    /// Fails when EDN divides an atom of it otherwise, for then this collection has
     /// other children than the ones seen here. O(tokens outside its brackets).
     fn childEnd(self: *Engine, d: *const Doc, i: u32) Error!u32 {
         // Nearly every child is a bare collection or one token.
         switch (d.tags[i]) {
             .lparen, .lbracket, .lbrace, .hash_set, .hash_fn => return d.pairs[i] + 1,
             .string => return i + 1,
-            .symbol, .keyword, .kw_nil, .kw_true, .kw_false => if (d.ends[i] != d.starts[i + 1]) return i + 1,
-            .integer, .float => if (d.ends[i] != d.starts[i + 1] and !overruns(d, i)) return i + 1,
+            .symbol, .keyword, .kw_nil, .kw_true, .kw_false, .integer => if (d.ends[i] != d.starts[i + 1]) return i + 1,
             else => {},
         }
         const end = try d.skip(i, 1);
@@ -763,10 +758,11 @@ pub const Engine = struct {
         while (k < end) switch (d.tags[k]) {
             .lparen, .lbracket, .lbrace, .hash_set, .hash_fn => k = d.pairs[k] + 1,
             else => {
-                if (splits(d, k) or overruns(d, k)) {
+                if (apart(d, k)) return self.fail("a blank after {s}: sedn cannot work in what holds it", .{d.text(k)});
+                if (splits(d, k)) {
                     var last = k;
                     while (splits(d, last)) last += 1;
-                    return self.fail("the reader takes {s} apart wrongly, so sedn cannot work in what holds it", .{try doc_mod.quote(self.a, d.src[d.starts[k]..d.ends[last]])});
+                    return self.fail("EDN and Clojure divide {s} differently, so sedn cannot work in what holds it", .{try doc_mod.quote(self.a, d.src[d.starts[k]..d.ends[last]])});
                 }
                 k += 1;
             },
@@ -1413,8 +1409,9 @@ pub const Engine = struct {
 
     /// What an atom reads as, for telling equal ones apart the way the reader
     /// does, with the reader's own decoding: an integer by its value (1, +1,
-    /// 1N, 0x1 and 2/2 are one), a ratio reduced, a float by its value, a
-    /// string and a character by what they stand for, the rest by spelling.
+    /// 1N, 0x1 and 2/2 are one), a ratio reduced, a float and a decimal by
+    /// value (1M and 1.0M are one), a string and a character by what they
+    /// stand for, the rest by spelling.
     fn atomKey(self: *Engine, f: Form) Error![]const u8 {
         const tags = try self.tagsOf(f);
         const p = reader.parser;
@@ -1432,7 +1429,7 @@ pub const Engine = struct {
                     self.nans += 1;
                     break :nan try std.fmt.allocPrint(self.a, "nan{d}", .{self.nans});
                 } else try std.fmt.allocPrint(self.a, "f{d}", .{if (v == 0) 0 else v}),
-                .big_decimal => |s| try self.cat(&.{ "m", s }),
+                .big_decimal => |s| try self.decimalKey(s),
                 .invalid => t.text,
             },
             .character => if (charIn(t.text)) |ch| try std.fmt.allocPrint(self.a, "c{d}", .{ch}) else t.text,
@@ -1440,6 +1437,22 @@ pub const Engine = struct {
             else => atomText(f),
         } else atomText(f);
         return self.cat(&.{ tags, "\x01", text });
+    }
+
+    /// A decimal, written without its M, as its digits between the outer zeros
+    /// and the place of the point before them: 1, 1.0 and 10e-1 are "m1@1".
+    fn decimalKey(self: *Engine, text: []const u8) Error![]const u8 {
+        const neg = text[0] == '-';
+        const body = if (neg or text[0] == '+') text[1..] else text;
+        const e = mem.findAny(u8, body, "eE") orelse body.len;
+        // The reader takes no exponent of more than 32 bits.
+        const exp = if (e < body.len) std.fmt.parseInt(i64, body[e + 1 ..], 10) catch return self.cat(&.{ "m", text }) else 0;
+        const dot = mem.findScalar(u8, body[0..e], '.') orelse e;
+        const digits = try self.cat(&.{ body[0..dot], body[@min(dot + 1, e)..e] });
+        const cut = mem.trimStart(u8, digits, "0");
+        if (cut.len == 0) return "m0";
+        const point = @as(i64, @intCast(dot)) - @as(i64, @intCast(digits.len - cut.len)) + exp;
+        return std.fmt.allocPrint(self.a, "m{s}{s}@{d}", .{ if (neg) "-" else "", mem.trimEnd(u8, cut, "0"), point });
     }
 
     /// A text that forms equal as the reader compares them share: atoms by

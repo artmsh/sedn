@@ -1040,11 +1040,12 @@ test "a message quotes one line of the document, 60 characters at most" {
 
 test "conj takes for the same member what the reader takes for a duplicate" {
     const pool = [_][]const u8{
-        "1",    "+1",                  "-1",                   "1N",                 "0x1",                  "01",       "2r1",       "2/2",     "1.0",       "1.00",  "1e0",    "10e-1",  "1M",     "1.0M",
-        "0",    "-0",                  "0.0",                  "-0.0",               "0N",                   "1/2",      "2/4",       "-1/2",    "-2/4",      "##Inf", "1e999",  "##-Inf", "-1e999", "36rZZ",
-        "1295", "9223372036854775808", "9223372036854775808N", "0x8000000000000000", "+9223372036854775808", "\"a\"",    "\"\\141\"", "\"\\t\"", "\"\t\"",    "\\a",   "\\o141", "\\tab",  "nil",    "true",
-        ":a",   "a",                   "[1]",                  "(1)",                "[+1]",                 "#{1}",     "#{0x1}",    "{1 2}",   "{+1 2}",    "#a 1",  "#b 1",   "#a 0x1", "[]",     "()",
-        "{}",   "#{}",                 ":a/b",                 "a/b",                "#:a{:b 1}",            "{:a/b 1}", "^:m a",     "'a",      "(quote a)",
+        "1",     "+1",                  "-1",                   "1N",                 "0x1",                  "01",       "2r1",       "2/2",     "1.0",    "1.00",  "1e0",    "10e-1",  "1M",     "1.0M",
+        "0",     "-0",                  "0.0",                  "-0.0",               "0N",                   "1/2",      "2/4",       "-1/2",    "-2/4",   "##Inf", "1e999",  "##-Inf", "-1e999", "36rZZ",
+        "1295",  "9223372036854775808", "9223372036854775808N", "0x8000000000000000", "+9223372036854775808", "\"a\"",    "\"\\141\"", "\"\\t\"", "\"\t\"", "\\a",   "\\o141", "\\tab",  "nil",    "true",
+        ":a",    "a",                   "[1]",                  "(1)",                "[+1]",                 "#{1}",     "#{0x1}",    "{1 2}",   "{+1 2}", "#a 1",  "#b 1",   "#a 0x1", "[]",     "()",
+        "{}",    "#{}",                 ":a/b",                 "a/b",                "#:a{:b 1}",            "{:a/b 1}", "^:m a",     "'a",      "10e-1M", "0M",    "-0.00M", "100M",   "1e2M",   ".5M",
+        "0.50M", "-0.5M",
     };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1076,34 +1077,50 @@ test "a first form is kept apart from a discarded one before it" {
     });
 }
 
-test "a collection with atoms the lexer runs together or splits is refused, and passed through off the path" {
+test "a collection with atoms that EDN divides otherwise is refused, and passed through off the path" {
     try table(&.{
-        .{ .p = "(dissoc-in [1])", .i = "[:http://x.y/z 1 2]" },
-        .{ .p = "(get-in [0])", .i = "[a:b 1]" },
-        .{ .p = "(count)", .i = "[1 a:b]" },
-        .{ .p = "(dissoc-in [:x])", .i = "{:a:b 1 :x 2}" },
-        .{ .p = "(update each str)", .i = "#{x:y}" },
-        .{ .p = "(conj 1)", .i = "(a :b nil:c)" },
-        .{ .p = "(conj 1)", .i = "[1:b]" },
         .{ .p = "(conj 1)", .i = "[a@b]" },
-        .{ .p = "(conj 1)", .i = "[#a:b c]" },
-        .{ .p = "(conj 1)", .i = "[#t a:b]" },
-        .{ .p = "(conj 1)", .i = "[^a:b c]" },
-        .{ .p = "(conj 1)", .i = "[#_a:b 1]" },
-        .{ .p = "(conj 1)", .i = "['a:b]" },
-        .{ .p = "(str \"x\")", .i = "a:b" },
-        .{ .p = "(assoc-in [:k] \\b)", .i = "{:k \\a;why\n}" },
-        .{ .p = "(conj 1)", .i = "[\\newline;c\n]" },
-        .{ .p = "(conj 1)", .i = "[\\a\"x\"]" },
-        .{ .p = "(conj 1)", .i = "[\\a\\b]" },
-        .{ .p = "(conj 1)", .i = "[\\\\;x\n]" },
-        .{ .p = "(assoc-in [:b] 2)", .i = "{:u [:http://x.y/z] :c [\\a;why\n] :b 1}", .w = "{:u [:http://x.y/z] :c [\\a;why\n] :b 2}", .unread = true },
-        .{ .p = "(get-in [:u])", .i = "{:u [a:b]}", .w = "[a:b]\n", .unread = true },
+        .{ .p = "(count)", .i = "[1'b]" },
+        .{ .p = "(count)", .i = "[2 1%2]" },
+        .{ .p = "(conj 1)", .i = "[#t a~b]" },
+        .{ .p = "(conj 1)", .i = "[#_a@b 1]" },
+        .{ .p = "(dissoc-in [0])", .i = "[## Inf 1]" },
+        .{ .p = "(get-in [0])", .i = "[##\n;c\nInf 1]" },
+        .{ .p = "(count)", .i = "[#_## Inf 1]" },
+        .{ .p = "(count)", .i = "[^:m #_ ## Inf a 1]" },
+        .{ .p = "(count)", .i = "[#: a{:b 1} 2]" },
+        .{ .p = "(count)", .i = "## Inf" },
+        .{ .p = "(conj ## Inf)", .i = "[1]" },
+        .{ .p = "(assoc-in [:b] 2)", .i = "{:u [a@b ## Inf] :b 1}", .w = "{:u [a@b ## Inf] :b 2}" },
+        .{ .p = "(get-in [:u])", .i = "{:u [a@b]}", .w = "[a@b]\n" },
+    });
+    try fails("(count)", "[0 1%2 3]", "divide 1%2 differently");
+    try fails("(count)", "[## Inf]", "a blank after ##");
+}
+
+test "a name with colons or outside ASCII is one form" {
+    try table(&.{
+        .{ .p = "(dissoc-in [1])", .i = "[:http://x.y/z 1 2]", .w = "[:http://x.y/z 2]" },
+        .{ .p = "(get-in [0])", .i = "[a:b 1]", .w = "a:b\n" },
+        .{ .p = "(count)", .i = "[1 a:b nil:c 'a:b ^a:b c]", .w = "5" },
+        .{ .p = "(dissoc-in [:x])", .i = "{:a:b 1 :x 2}", .w = "{:a:b 1}" },
+        .{ .p = "(update each str)", .i = "#{x:y}", .w = "#{\"x:y\"}" },
+        .{ .p = "(conj 1)", .i = "[#a:b c #t a:b #_a:b]", .w = "[#a:b c #t a:b #_a:b 1]" },
+        .{ .p = "(str \"x\")", .i = "a:b", .w = "\"a:bx\"" },
+        .{ .p = "(assoc-in [:http://x.y/z] 1)", .i = "{}", .w = "{:http://x.y/z 1}" },
+        .{ .p = "(assoc-in [:u] test:jvm)", .i = "{}", .w = "{:u test:jvm}" },
+        .{ .p = "(assoc-in [:caf\xc3\xa9] 2)", .i = "{:caf\xc3\xa9 1}", .w = "{:caf\xc3\xa9 2}" },
+        .{ .p = "(dissoc-in [\xe2\x80\x9ca\xe2\x80\x9d])", .i = "{\xe2\x80\x9ca\xe2\x80\x9d 1 \xf0\x9f\x98\x80 2}", .w = "{\xf0\x9f\x98\x80 2}" },
+    });
+}
+
+test "a character ends where the next form or comment begins" {
+    try table(&.{
+        .{ .p = "(assoc-in [:k] \\b)", .i = "{:k \\a;why\n}", .w = "{:k \\b;why\n}" },
+        .{ .p = "(count)", .i = "[\\newline;c\n \\a\"x\" \\a\\b \\\\;x\n]", .w = "6" },
         .{ .p = "(conj \\b)", .i = "[\\; \\\" \\a]", .w = "[\\; \\\" \\a \\b]" },
         .{ .p = "(conj 1)", .i = "[\"a\"b[1]c{}\\a #t\"x\"]", .w = "[\"a\"b[1]c{}\\a #t\"x\" 1]" },
         .{ .p = "(conj 1)", .i = "[a/b :a/b #a#b 0 1.5 -1 ##Inf nil]", .w = "[a/b :a/b #a#b 0 1.5 -1 ##Inf nil 1]" },
-        .{ .p = "(assoc-in [:http://x.y/z] 1)", .i = "{}" },
-        .{ .p = "(assoc-in [:u] test:jvm)", .i = "{}" },
     });
 }
 
@@ -1120,17 +1137,15 @@ test "atoms that touch and are read as clojure.edn reads them are edited" {
     });
 }
 
-test "a number that runs on over a # and a character over a ^ are refused" {
+test "a number ends at a # and a character at a ^" {
     try table(&.{
-        .{ .p = "(assoc-in [0] x)", .i = "[1#{2} 3]" },
-        .{ .p = "(count)", .i = "[1.5#b 2]" },
-        .{ .p = "(count)", .i = "[1N#_b 2]" },
-        .{ .p = "(count)", .i = "[\\a^b c]" },
-        .{ .p = "(count)", .i = "[\\newline^b c]" },
-        .{ .p = "(assoc-in [:b] 2)", .i = "{:a [1#{2}] :b 1}", .w = "{:a [1#{2}] :b 2}", .unread = true },
+        .{ .p = "(assoc-in [0] x)", .i = "[1#{2} 3]", .w = "[x #{2} 3]" },
+        .{ .p = "(count)", .i = "[1.5#b 2]", .w = "2" },
+        .{ .p = "(count)", .i = "[1N#_b 2]", .w = "2" },
+        .{ .p = "(count)", .i = "[\\a^b c]", .w = "2" },
+        .{ .p = "(count)", .i = "[\\newline^b c]", .w = "2" },
+        .{ .p = "(assoc-in [:b] 2)", .i = "{:a [1#{2}] :b 1}", .w = "{:a [1#{2}] :b 2}" },
     });
-    try fails("(count)", "[0 1#{2} 3]", "takes 1# apart");
-    try fails("(count)", "[0 \\a^b 3]", "takes \\a^b apart");
 }
 
 test "a delete of several entries takes its line end from what is left" {
@@ -1155,31 +1170,23 @@ test "an added entry leaves the text before a comma that ends the last one" {
     });
 }
 
-test "a character written before a comment keeps a blank between them" {
-    // The lexer runs a character on over a ; and an op refuses what holds such text.
+test "a character written before a comment stays apart from it" {
     try table(&.{
-        .{ .p = "(assoc-in [:a] \\a)", .i = "{:a 1;c\n}", .w = "{:a \\a ;c\n}" },
-        .{ .p = "(assoc-in [:a] \\a) (assoc-in [:b] 1)", .i = "{:a 1;c\n}", .w = "{:a \\a ;c\n :b 1\n}" },
-        .{ .p = "(assoc-in [0] #t \\a)", .i = "[1;c\n 2]", .w = "[#t \\a ;c\n 2]" },
-        .{ .p = "(assoc-in [] \\newline)", .i = "1;c\n", .w = "\\newline ;c\n" },
-        .{ .p = "(assoc-in [0] [\\a])", .i = "[1;c\n]", .w = "[[\\a];c\n]" },
-        .{ .p = "(sort)", .i = "{:d 1;\n:a \\b}", .w = "{:a \\b ;\n:d 1}" },
+        .{ .p = "(assoc-in [:a] \\a)", .i = "{:a 1;c\n}", .w = "{:a \\a;c\n}" },
+        .{ .p = "(assoc-in [:a] \\a) (assoc-in [:b] 1)", .i = "{:a 1;c\n}", .w = "{:a \\a;c\n :b 1\n}" },
+        .{ .p = "(assoc-in [0] #t \\a)", .i = "[1;c\n 2]", .w = "[#t \\a;c\n 2]" },
+        .{ .p = "(assoc-in [] \\newline)", .i = "1;c\n", .w = "\\newline;c\n" },
+        .{ .p = "(sort)", .i = "{:d 1;\n:a \\b}", .w = "{:a \\b;\n:d 1}" },
     });
 }
 
 test "a character outside ASCII is the character" {
-    // clz-reader has no value for it, so --check refuses it; an op does not.
     try table(&.{
-        .{ .p = "(update-in [0] str \"x\")", .i = "[\\\xc3\xa9]", .w = "[\"\xc3\xa9x\"]", .unread = true },
+        .{ .p = "(update-in [0] str \"x\")", .i = "[\\\xc3\xa9]", .w = "[\"\xc3\xa9x\"]" },
         .{ .p = "(update-in [] str)", .i = "\\\xf0\x9f\x98\x80", .w = "\"\xf0\x9f\x98\x80\"", .unread = true },
     });
     // Another spelling of a key that is there is refused for it as for any other.
     try fails("(assoc-in [\\" ++ "u00e9] 2)", "{\\\xc3\xa9 1}", "reads the same as the key");
-}
-
-test "a refusal of atoms that touch names them" {
-    try fails("(dissoc-in [1])", "[1 :http://x.y/z 2]", ":http://x.y/z");
-    try fails("(conj 1)", "[\\a;why\n]", "\\a;why");
 }
 
 test "sort puts integers and floats together by value" {
