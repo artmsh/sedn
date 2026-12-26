@@ -54,10 +54,13 @@
   (let [n (note!)]
     (case (int (rnd 4)) 0 (str "#_d" n) 1 (str "#_ {:d " n "}") 2 (str "#_ #_ d" n " e") (str "#_[ d" n " ; in\n ]"))))
 
+(defn- odd-blank "A blank that no editor writes, now and then." []
+  (when (chance 0.03) (str (char (pick [0x0b 0x0c 0x1c 0x2003 0x3000])))))
+
 (defn- wild-gap []
   (case (int (rnd 12))
     (0 1 2) " " 3 "\n" 4 ", " 5 "  " 6 " ,\n  " 7 (str " " (comment-text) "\n") 8 (str " " (discard-text) " ")
-    9 "\t" 10 (str (comment-text) "\n   ") "\n\n "))
+    9 (or (odd-blank) "\t") 10 (str (comment-text) "\n   ") "\n\n "))
 
 (defn- style [indent]
   (case (int (weighted 5 0 5 1 2 2))
@@ -65,7 +68,7 @@
         {:open (constantly (if (chance 0.06) " " "")) :sep (constantly sep) :close (constantly (if (chance 0.06) " " ""))})
     1 (let [in (str "\n" indent (pick [" " "  "])) c (if (chance 0.3) 0.3 0.0) d (if (chance 0.15) 0.2 0.0)
             own-open (chance 0.25) own-close (chance 0.3) blank (if (chance 0.15) 0.3 0.0) comma (chance 0.1)
-            before (fn [] (str (when comma ",") (when (chance c) (str " " (comment-text)))
+            before (fn [] (str (when comma ",") (odd-blank) (when (chance c) (str " " (comment-text)))
                                (when (chance blank) "\n") in
                                (when (chance (/ c 2)) (str (comment-text) in))
                                (when (chance d) (str (discard-text) (if (chance 0.5) in " ")))))]

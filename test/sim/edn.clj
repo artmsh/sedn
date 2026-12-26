@@ -11,8 +11,8 @@
 (defn- bad! [pos why]
   (throw (ex-info why {:edn :bad :pos pos})))
 
-(def ^:private ends #{\space \, \tab \newline \return \formfeed \( \) \[ \] \{ \} \" \; \\ \^})
-(def ^:private blank #{\space \, \tab \newline \return \formfeed})
+(defn- blank [c] (or (= \, c) (Character/isWhitespace (char c))))
+(defn- ends [c] (or (blank c) (contains? #{\( \) \[ \] \{ \} \" \; \\ \^} c)))
 
 (defn- run-end
   "The first index from i on where p holds of the character, or the end of s."

@@ -528,8 +528,7 @@ pub const Kids = union(enum) {
 };
 
 /// Whether atom i and the token after it are two forms to Clojure, as whose the
-/// lexer divides them, and to clojure.edn one symbol, as a@b, or a malformed
-/// number, as 1'b and 1%2.
+/// lexer divides them, and to clojure.edn none: a@b, 1'b and 1%2 are errors.
 fn splits(d: *const Doc, i: u32) bool {
     if (d.ends[i] != d.starts[i + 1]) return false;
     switch (d.tags[i]) {
@@ -537,7 +536,8 @@ fn splits(d: *const Doc, i: u32) bool {
         else => return false,
     }
     return switch (d.tags[i + 1]) {
-        .symbol, .keyword, .auto_keyword, .integer, .float, .kw_nil, .kw_true, .kw_false => true,
+        // A # ends a number for both.
+        .symbol, .keyword, .auto_keyword, .integer, .float, .kw_nil, .kw_true, .kw_false => d.src[d.starts[i + 1]] != '#',
         .quote, .deref, .backtick, .unquote, .splice_unquote => true,
         else => false,
     };
@@ -592,7 +592,7 @@ fn materializedFrom(x: Form, orig: Form) bool {
     };
 }
 
-const blank_chars = " \t\r\n,";
+const blank_chars = " \t\r\n,\x0b\x0c\x1c\x1d\x1e\x1f";
 
 /// Whether the first line of s ends in CR LF; null when s has no line end.
 fn crlfIn(s: []const u8) ?bool {
@@ -1336,10 +1336,10 @@ pub const Engine = struct {
                 joined = try self.cat(&.{ gb, ga });
             }
         } else {
-            const lead = mem.findNone(u8, ga, " \t\r,") orelse ga.len;
-            if (lead < ga.len and ga[lead] == '\n') {
+            // Its comment is cut off above, so only blanks can stand before a line end.
+            if (mem.findScalar(u8, ga, '\n')) |nl| {
                 // The entry had its line to itself: the line goes.
-                joined = try self.cat(&.{ gb[0 .. mem.findScalarLast(u8, gb, '\n').? + 1], ga[lead + 1 ..] });
+                joined = try self.cat(&.{ gb[0 .. mem.findScalarLast(u8, gb, '\n').? + 1], ga[nl + 1 ..] });
             } else if (has_next) {
                 // A sibling shared the line and takes over its indentation.
                 joined = gb;
@@ -1415,9 +1415,10 @@ pub const Engine = struct {
     /// stand for, the rest by spelling. Under a tag (strict) Clojure compares
     /// with Java's equals: 1N is not 1 there, 1.0M not 1M, -0.0 not 0.0, and
     /// one ##NaN is another.
-    fn atomKey(self: *Engine, f: Form, under_tag: bool) Error![]const u8 {
+    fn atomKey(self: *Engine, f: Form, outer: Under) Error![]const u8 {
         const tags = try self.tagsOf(f);
-        const strict = under_tag or tags.len > 0;
+        const under: Under = if (tags.len > 0) .tag else outer;
+        const strict = under == .tag;
         const p = reader.parser;
         const big: []const u8 = if (strict) "n" else "i";
         const read: ?[]const u8 = if (bareToken(f)) |t| switch (t.tag) {
@@ -1431,7 +1432,7 @@ pub const Engine = struct {
             .float => switch (p.decodeFloat(t.text)) {
                 .float => |v| if (std.math.isNan(v)) nan: {
                     // ##NaN equals nothing, itself included.
-                    if (strict) break :nan "nan";
+                    if (under != .nothing) break :nan "nan";
                     self.nans += 1;
                     break :nan try std.fmt.allocPrint(self.a, "nan{d}", .{self.nans});
                 } else try std.fmt.allocPrint(self.a, "f{d}", .{if (v == 0 and !strict) 0 else v}),
@@ -1470,13 +1471,17 @@ pub const Engine = struct {
     /// for a form nested deeper than any the reader takes, which equals none
     /// that it does. O(the form, and a sort per collection).
     fn valueKey(self: *Engine, f: Form, depth: usize) Error!?[]const u8 {
-        return self.keyOf(f, depth, false);
+        return self.keyOf(f, depth, .nothing);
     }
 
-    fn keyOf(self: *Engine, f: Form, depth: usize, under_tag: bool) Error!?[]const u8 {
+    /// What a form stands under, which decides how Clojure compares it: a tag, or a key or
+    /// member of a collection under one, which is looked up with = again.
+    const Under = enum { nothing, tag, key_under_tag };
+
+    fn keyOf(self: *Engine, f: Form, depth: usize, outer: Under) Error!?[]const u8 {
         if (depth > MAX_DEPTH) return null;
         const kind = kindOf(f);
-        if (kind == .atom) return try self.atomKey(f, under_tag);
+        if (kind == .atom) return try self.atomKey(f, outer);
         const ns = nsOf(f);
         var tags = try self.tagsOf(f);
         if (ns) |n| {
@@ -1484,16 +1489,17 @@ pub const Engine = struct {
             const pre = try self.cat(&.{ "#:", n, " " });
             if (mem.endsWith(u8, tags, pre)) tags = tags[0 .. tags.len - pre.len];
         }
-        const in_tag = under_tag or tags.len > 0;
+        const under: Under = if (tags.len > 0) .tag else outer;
+        const looked_up: Under = if (under == .tag and (kind == .map or kind == .set)) .key_under_tag else under;
         var parts: std.ArrayList([]const u8) = .empty;
         var it = Kids.of(self, f).?;
         while (try it.next()) |x| {
             if (kind == .map) {
-                const k = (try self.keyOf(try self.qualified(ns, x), depth + 1, in_tag)) orelse return null;
+                const k = (try self.keyOf(try self.qualified(ns, x), depth + 1, looked_up)) orelse return null;
                 // An odd map is not this op's to report.
-                const v = if (try it.next()) |v| (try self.keyOf(v, depth + 1, in_tag)) orelse return null else "";
+                const v = if (try it.next()) |v| (try self.keyOf(v, depth + 1, under)) orelse return null else "";
                 try parts.append(self.a, try std.fmt.allocPrint(self.a, "{d}:{s}{s}", .{ k.len, k, v }));
-            } else try parts.append(self.a, (try self.keyOf(x, depth + 1, in_tag)) orelse return null);
+            } else try parts.append(self.a, (try self.keyOf(x, depth + 1, looked_up)) orelse return null);
         }
         if (kind == .map or kind == .set) {
             mem.sort([]const u8, parts.items, {}, textLess);

@@ -168,11 +168,13 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
 - A path has at most 512 segments.
 - What is valid EDN is decided by clz-reader, which reads as Clojure 1.12.8 does but for rare cases:
   a digit outside ASCII begins a symbol (`٣`), half of a surrogate pair is refused (`"\ud83d"`), what
-  `#inst` and `#uuid` hold is not looked at, and `#{##NaN ##NaN}` is no duplicate.
+  `#inst` and `#uuid` hold is not looked at, `#{##NaN ##NaN}` is no duplicate, a tag may begin outside
+  ASCII (`#日本 1`), and `#: a{}` is refused.
 - sedn refuses two things that `clojure.edn` takes for part of a name: a quote (`'x`) and a byte order
   mark.
-- An op refuses to work in a collection with a blank after `##` (`## Inf`), or with an atom that EDN
-  and Clojure divide differently (`a@b`, `1'b`). Elsewhere in the file such text stays as it is.
+- An op refuses to work in a collection with a blank after `##` (`## Inf`), or with an atom that
+  Clojure divides in two and `clojure.edn` refuses (`a@b`, `1'b`). Elsewhere in the file such text
+  stays as it is.
 
 ## Development
 

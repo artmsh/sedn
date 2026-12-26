@@ -576,9 +576,19 @@ test "lenses: review round 4" {
     // Nor is 1.0M there 1M, 1N 1, or -0.0 0.0.
     try t("(conj #t 1.0M #t 10e-1M #t 0x1 #t [1N])", "#{#t 1M #t 1 #t (1)}", "#{#t 1M #t 1 #t (1) #t 1.0M #t [1N]}");
     try t("(conj #t 1N #t -0.0)", "#{#t 1 #t 0.0}", "#{#t 1 #t 0.0 #t 1N #t -0.0}");
+    // Except as a key or a member, which Clojure looks up with =.
+    try t("(conj #t {1N 2} #t #{1N} #t {1 2N})", "#{#t {1 2} #t #{1}}", "#{#t {1 2} #t #{1} #t {1 2N}}");
     // An atom that reads as itself is not one decoded, nor two tags one with a NUL in its name.
     try t("(conj i1 f1 sa)", "#{1 1.0 \"a\"}", "#{1 1.0 \"a\" i1 f1 sa}");
     try t("(assoc-in [#a #b :k] 2)", "{#a\x00#b :k 1}", "{#a\x00#b :k 1 #a #b :k 2}");
+}
+
+test "an entry that goes leaves the comments below it, whatever blank ends its line" {
+    inline for (.{ " ", ",", "\t", "\x0b", "\x0c", "\x1c", "\u{2003}", "\u{3000}" }) |b| {
+        try t("(dissoc-in [:b])", "{:a 1\n :b 2" ++ b ++ "\n ;; keep\n :c 3}", "{:a 1\n ;; keep\n :c 3}");
+        try t("(delete (*> (select-entries #{:b})))", "{:a 1\n :b 2" ++ b ++ "; b\n ;; keep\n\n ;; both\n :c 3}", "{:a 1\n ;; keep\n\n ;; both\n :c 3}");
+        try t("(dissoc-in [1])", "[1\n 2" ++ b ++ "\n ;; keep\n 3]", "[1\n ;; keep\n 3]");
+    }
 }
 
 test "arithmetic refuses the numbers it cannot do exactly" {

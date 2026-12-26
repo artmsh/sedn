@@ -707,8 +707,8 @@ const Reading = struct {
     tree: *const reader.ast.Ast,
     src: []const u8,
     twice: ?[]const u8 = null,
-    /// Under a tag, where Clojure compares with Java's equals.
-    strict: bool = false,
+    /// Under a tag Clojure compares with Java's equals, but looks keys and members up with =.
+    under: enum { nothing, tag, key_under_tag } = .nothing,
 
     fn put(r: *Reading, comptime f: []const u8, args: anytype) Allocator.Error![]const u8 {
         return std.fmt.allocPrint(r.a, f, args);
@@ -723,14 +723,14 @@ const Reading = struct {
             .integer => return r.put("i{d}", .{t.integerValue(id)}),
             .big_int => {
                 const s = mem.trimStart(u8, t.bigIntValue(id), "+");
-                return r.put("{s}{s}", .{ if (r.strict) "big" else "i", if (mem.eql(u8, s, "-0")) "0" else s });
+                return r.put("{s}{s}", .{ if (r.under == .tag) "big" else "i", if (mem.eql(u8, s, "-0")) "0" else s });
             },
             .ratio => return r.put("r{d}:{d}", .{ t.ratioValue(id).numerator, t.ratioValue(id).denominator }),
             .big_decimal => return r.decimal(t.bigDecimalValue(id)),
             .float => {
                 const f = t.floatValue(id);
-                if (std.math.isNan(f)) return if (r.strict) "fnan" else "\x01nan";
-                return r.put("f{d}", .{if (f == 0 and !r.strict) 0 else f});
+                if (std.math.isNan(f)) return if (r.under != .nothing) "fnan" else "\x01nan";
+                return r.put("f{d}", .{if (f == 0 and r.under != .tag) 0 else f});
             },
             .character => return r.put("c{d}", .{t.characterValue(id)}),
             .string => return r.put("s{s}", .{t.stringValue(id)}),
@@ -738,9 +738,9 @@ const Reading = struct {
             .keyword => return r.put("k{s}", .{mem.trimStart(u8, t.keywordValue(id), ":")}),
             .meta => return r.of(t.children(id)[1]),
             .tagged_literal => {
-                const was = r.strict;
-                defer r.strict = was;
-                r.strict = true;
+                const was = r.under;
+                defer r.under = was;
+                r.under = .tag;
                 return r.put("#{s} {s}", .{ t.symbolName(t.children(id)[0]), try r.of(t.children(id)[1]) });
             },
             .namespaced_map => {
@@ -762,7 +762,7 @@ const Reading = struct {
         var past = false;
         const e = power;
         const places = if (mem.findScalar(u8, mantissa, '.')) |dot| mantissa.len - dot - 1 else 0;
-        const scale = if (r.strict) try r.put("s{d}", .{@as(i64, @intCast(places)) - e}) else "";
+        const scale = if (r.under == .tag) try r.put("s{d}", .{@as(i64, @intCast(places)) - e}) else "";
         for (mantissa) |ch| if (ch == '.') {
             past = true;
         } else if (ch != '+' and ch != '-') {
@@ -782,14 +782,16 @@ const Reading = struct {
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         var i: usize = 0;
         while (i < kids.len) : (i += if (tag == .map) 2 else 1) {
+            const was = r.under;
+            if (keyed and was == .tag) r.under = .key_under_tag;
             var k = try r.of(kids[i]);
             if (ns) |x| k = try qualify(r.a, x, k);
             // The keys and members of one literal are compared with =, under a tag too.
-            const was = r.strict;
-            r.strict = false;
-            var own = if (was and keyed) try r.of(kids[i]) else k;
-            r.strict = was;
-            if (was and keyed) if (ns) |x| {
+            r.under = .nothing;
+            const apart = keyed and was != .nothing;
+            var own = if (apart) try r.of(kids[i]) else k;
+            r.under = was;
+            if (apart) if (ns) |x| {
                 own = try qualify(r.a, x, own);
             };
             if (keyed and (try seen.getOrPut(r.a, own)).found_existing and mem.findScalar(u8, own, NOTHING) == null) {

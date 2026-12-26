@@ -179,21 +179,23 @@ pub fn sameTokens(arena: Allocator, a: []const u8, b: []const u8) bool {
     if (!std.mem.eql(Tag, ta.tags, tb.tags)) return false;
     for (ta.tags, 0..) |tag, i| {
         if (!std.mem.eql(u8, a[ta.starts[i]..ta.ends[i]], b[tb.starts[i]..tb.ends[i]])) return false;
-        if (i == 0 or tag == .eof or !joins(ta.tags[i - 1], tag)) continue;
+        if (i == 0 or tag == .eof or !joins(ta.tags[i - 1], tag, a[ta.starts[i]])) continue;
         if ((ta.starts[i] == ta.ends[i - 1]) != (tb.starts[i] == tb.ends[i - 1])) return false;
     }
     return true;
 }
 
 /// Whether `next` right after `tag` can read otherwise than with a space between
-/// them. The lexer divides as Clojure does; to clojure.edn 'x and a@b are one
-/// symbol, and 1'b is no number.
-fn joins(tag: Tag, next: Tag) bool {
+/// them. The lexer divides as Clojure does; to clojure.edn 'x is one symbol, and
+/// a@b and 1'b are errors. first is what next begins with.
+fn joins(tag: Tag, next: Tag, first: u8) bool {
     if (tag == .err or next == .err) return true;
     switch (tag) {
         .lparen, .rparen, .lbracket, .rbracket, .lbrace, .rbrace, .hash_set, .hash_fn, .string, .regex => return false,
         // Whatever comes next is a form of its own.
         .hash_discard, .meta => return false,
+        // A # ends a number.
+        .integer, .float => if (first == '#') return false,
         else => {},
     }
     return switch (next) {

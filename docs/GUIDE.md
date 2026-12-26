@@ -35,11 +35,11 @@ A path finds a key or a set member as it is written: `10` does not find `0xA`, n
 string spelled with an escape, but the entries of a map or a set used as a key may stand in any
 order. Of a key that the document holds twice a path takes the first. What sedn writes is
 compared as the reader compares, where `1`, `+1`, `1N` and `0x1` are one key, `1M` equals `1.0M`
-and `[1]` equals `(1)`; under a tag a number equals only one of its own type, as in Clojure, so `#a 1`
-and `#a 1N` are two. A new key that reads the same as one spelled otherwise is an error, because replacing it
-would be a guess, and a member that the set holds in another spelling is not added again. A write
-into the members of a set keeps one of those that end up equal. Only what the op wrote is
-compared, so a key or a member that was in the document twice passes through.
+and `[1]` equals `(1)`; under a tag a number equals only one of its own type, as in Clojure, so
+`#a 1` and `#a 1N` are two. A new key that reads the same as one spelled otherwise is an error,
+because replacing it would be a guess, and a member that the set holds in another spelling is not
+added again. A write into the members of a set keeps one of those that end up equal. Only what the
+op wrote is compared, so a key or a member that was in the document twice passes through.
 
 The functions carry Clojure's names. Their arguments are plain keys, indexes and members: `*` and
 `{:k v}` have their second meaning in a path only, so `(assoc * 1)` and `(dissoc *)` are the way
@@ -200,10 +200,6 @@ if either text breaks a rule. An `old_string` that is not in the file, or is the
 `new_string`, gets no decision, since the tool refuses it, and neither does input that sedn cannot
 read. As in the tools, white space at the ends of `file_path` does not count.
 
-In a file with a character literal right before a comment, a string, another character or metadata
-(`\a;why`, `\a\b`), or a number right before a `#` (`1#{2}`), which sedn's lexer reads as one token, the
-first rule never holds. A space between the two helps.
-
 In Claude Code's `settings.json`:
 
 ```json
@@ -236,9 +232,9 @@ It does not see edits made from the shell (`sed -i`, a redirect).
   cannot be compared with others, so writing one into a set or as a key of a map is an error; one
   that was there is left alone.
 - An op is refused in a collection that holds a `##` or `#:` with a blank after it (`## Inf`), or an
-  atom that EDN and Clojure divide differently: `a@b` is one symbol to `clojure.edn` and two forms to
-  Clojure, and `1'b` is no number. Elsewhere in the file such text stays as it is. Other forms may
-  touch: `a\b`, `1[2]`, `1#{2}` and `"x"y` are two forms each.
+  atom that Clojure divides in two and `clojure.edn` refuses (`a@b`, `1'b`). Elsewhere in the file
+  such text stays as it is. Other forms may touch: `a\b`, `1[2]`, `1#{2}` and `"x"y` are two forms
+  each.
 - A comment ends at a line feed, not at a carriage return alone.
 
 ## How it works
