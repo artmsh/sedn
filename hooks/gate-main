@@ -20,6 +20,8 @@ PATH=/opt/homebrew/bin:/usr/local/bin:$PATH:/usr/bin:/bin:/usr/sbin:/sbin; expor
 say() { echo "gate: $*" >&2; }
 refuse() { say "REFUSED: $*"; exit 1; }
 main=refs/heads/main
+# git replace shows other files under a commit's name: what is tested and recorded is the commit itself.
+export GIT_NO_REPLACE_OBJECTS=1
 common=$(git rev-parse --path-format=absolute --git-common-dir) || refuse "not in a git repository"
 state=$common/gate
 
@@ -101,7 +103,7 @@ clean() {
   env -i PATH="$PATH" HOME="$tmp/home" TMPDIR="$tmp/tmp" LANG=en_US.UTF-8 USER="$(id -un)" \
     ${DEVELOPER_DIR:+"DEVELOPER_DIR=$DEVELOPER_DIR"} ${SDKROOT:+"SDKROOT=$SDKROOT"} \
     ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig}" \
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 "$@"
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1 "$@"
 }
 
 # perl -e "$limited" SECONDS STATE KEY NAME LOG COMMAND...: one run at a time, in a process group of its own
@@ -136,6 +138,17 @@ limited='
   $put->("$state/seconds", $took);
   $put->($record, strftime("$name on %F %T, $took s", localtime))'
 
+# perl -e "$briefly" SECONDS COMMAND...: exit 124 when time is up, with all that COMMAND started.
+# shellcheck disable=SC2016 # perl's variables
+briefly='
+  my $limit = shift; my $pid = fork; die "fork: $!\n" unless defined $pid;
+  if (!$pid) { setpgrp 0, 0; exec @ARGV or die "$ARGV[0]: $!\n" }
+  setpgrp $pid, $pid;
+  $SIG{ALRM} = sub { kill "KILL", -$pid; exit 124 }; $SIG{$_} = sub { kill "KILL", -$pid; exit 130 } for qw(INT TERM HUP);
+  alarm($limit || 1); waitpid $pid, 0; my $status = $?;
+  alarm 0; kill "KILL", -$pid;
+  exit($status & 127 ? 128 + ($status & 127) : $status >> 8)'
+
 limit=${SEDN_GATE_TIMEOUT:-$([ -n "$moving" ] && echo 60 || echo 900)}
 case $limit in ''|*[!0-9]*) denied "SEDN_GATE_TIMEOUT is not a number of seconds: $limit" ;; esac
 
@@ -143,7 +156,12 @@ case $limit in ''|*[!0-9]*) denied "SEDN_GATE_TIMEOUT is not a number of seconds
 passes() {
   work=$tmp/$1
   mkdir -p "$work" "$tmp/home" "$tmp/tmp" && git cat-file blob "$1" >"$work/gate.sh" || denied "cannot read tools/gate.sh"
-  versions=$(clean bash "$work/gate.sh" --versions 2>&1) || denied "$versions"
+  versions=$(clean /usr/bin/perl -e "$briefly" "$limit" bash "$work/gate.sh" --versions 2>&1)
+  case $? in
+    0) ;;
+    124) denied "tools/gate.sh --versions ran out of time ($limit s)" ;;
+    *) denied "$versions" ;;
+  esac
   key=$(printf '%s\n' "$tree" "$1" "$versions" | shasum | cut -d' ' -f1)
   if [ -e "$state/passed/$key" ]; then
     say "$short: these files passed before: $(cat "$state/passed/$key")"

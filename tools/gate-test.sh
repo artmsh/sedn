@@ -57,8 +57,8 @@ EOF
 }
 # stub CHECK: a tools/gate.sh that counts its runs in $w/runs.
 stub() {
-  printf '#!/usr/bin/env bash\nif [ "${1:-}" = --versions ]; then [ ! -e "%s/missing" ] || { echo "missing tool: zig"; exit 1; }; echo 1; exit; fi\necho run >>"%s/runs"\n%s\necho "PASSED stub"\n' \
-    "$w" "$w" "$1" >tools/gate.sh
+  printf '#!/usr/bin/env bash\nif [ "${1:-}" = --versions ]; then [ ! -e "%s/missing" ] || { echo "missing tool: zig"; exit 1; }; [ ! -e "%s/slow" ] || { sleep 300 & echo $! >"%s/pid"; wait; }; echo 1; exit; fi\necho run >>"%s/runs"\n%s\necho "PASSED stub"\n' \
+    "$w" "$w" "$w" "$w" "$1" >tools/gate.sh
 }
 runs() { grep -c . "$w/runs" 2>/dev/null || true; }
 fresh() { : >"$w/runs"; }
@@ -201,6 +201,14 @@ the_run() {
   eq "two runs at once: one tests, the other takes its pass" "0 0 1" "$? $one $(runs)"
   touch "$w/missing"; try git merge --ff-only good; eq "a missing tool refuses" "1 $base" "$(($? != 0)) $(main)"; rm "$w/missing"
   said "and is named" "missing tool: zig"
+  touch "$w/slow"; began=$SECONDS
+  SEDN_GATE_TIMEOUT=2 try git merge --ff-only good; eq "a tool that hangs when asked for its version refuses" "1 $base" "$(($? != 0)) $(main)"; rm "$w/slow"
+  said "and the message says so" "--versions ran out of time (2 s)"
+  eq "within the limit, with all it started" "1 gone" "$((SECONDS - began < 20)) $(kill -0 "$(cat "$w/pid")" 2>/dev/null && echo alive || echo gone)"
+  rm -rf .git/gate/passed; try hooks/gate-main good; git replace bad good
+  try git update-ref refs/heads/main bad; eq "git replace does not lend a commit the pass of another" "1 $base" "$(($? != 0)) $(main)"
+  said "its own files are tested" "failed: red"
+  git replace -d bad >/dev/null; back
   rm -rf .git/gate/passed; echo 100 >.git/gate/seconds; fresh
   try git merge --ff-only good; eq "checks that take over a minute are not run under main's lock" "1 $base 0" "$(($? != 0)) $(main) $(runs)"
   said "and the command to run is named" "Run hooks/gate-main $(git rev-parse --short good)"
