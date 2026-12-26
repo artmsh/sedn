@@ -33,7 +33,7 @@ collection is missing, a selector is a key like any other: `(assoc-in [:hooks {:
 
 A path finds a key or a set member as it is written: `10` does not find `0xA`, nor `"a"` the same
 string spelled with an escape, but the entries of a map or a set used as a key may stand in any
-order. Of a key that the document holds twice a path takes the first. What sedn writes is
+order. So does a predicate: `(only #{2/4})` does not find `1/2`. Of a key that the document holds twice a path takes the first. What sedn writes is
 compared as the reader compares, where `1`, `+1`, `1N` and `0x1` are one key, `1M` equals `1.0M`
 and `[1]` equals `(1)`; under a tag a number equals only one of its own type, as in Clojure, so
 `#a 1` and `#a 1N` are two. A new key that reads the same as one spelled otherwise is an error,
@@ -203,7 +203,8 @@ with a deleted text, and writes the whole file when `old_string` is empty and th
 blank. A later version can differ. Where the tool may write either kind of quote, the call is denied
 if either text breaks a rule. An `old_string` that is not in the file, or is the same as
 `new_string`, gets no decision, since the tool refuses it, and neither does input that sedn cannot
-read. As in the tools, white space at the ends of `file_path` does not count.
+read. Half of a surrogate pair counts as U+FFFD, which the tools write for it. As in the tools, white
+space at the ends of `file_path` does not count.
 
 In Claude Code's `settings.json`:
 
@@ -231,7 +232,8 @@ It does not see edits made from the shell (`sed -i`, a redirect).
   going to replace; they are safe to delete. With several files it can also leave some replaced and
   the others as they were, with no message that says which.
 - A file of 2 GiB or more is refused.
-- A byte order mark is a syntax error.
+- A byte order mark is a syntax error. Edit and Write keep the one a file has, so the hook denies
+  what they would leave there; `tail -c +4` takes it off.
 - The column in a message counts bytes.
 - `--check`, and so the hook, refuses more than 512 levels of nesting. A member or key nested deeper
   cannot be compared with others, so writing one into a set or as a key of a map is an error; one
@@ -240,6 +242,10 @@ It does not see edits made from the shell (`sed -i`, a redirect).
   atom that Clojure divides in two and `clojure.edn` refuses (`a@b`, `1'b`). Elsewhere in the file
   such text stays as it is. Other forms may touch: `a\b`, `1[2]`, `1#{2}` and `"x"y` are two forms
   each.
+- Members of a set and keys of a map that Clojure's `=` takes for one are one, so `#t #{1.0M}` is not
+  added beside `#t #{1M}`. A Clojure set may keep both.
+- A keyword that begins with a digit (`:1`) cannot be written into a `#:ns{...}` map, unless it is of
+  that namespace.
 - A comment ends at a line feed, not at a carriage return alone.
 
 ## How it works

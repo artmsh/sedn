@@ -79,7 +79,7 @@ The owner asked to "Add lenses syntax to sedn" and, offered Specter navigators, 
 ## Checking a file
 
 - … run `sedn --check FILE...` and get `FILE:LINE:COL: message` for each file that is not strict EDN, in order to find a break before the program that reads the file does. It reports unbalanced brackets, an odd map, a duplicate key and Clojure-only syntax. A file that cannot be read is reported too, the rest is still checked, and the status is 2. † (guide Files; `fea3464`; dk 2195)
-- … get messages of a bounded length, quoting at most 60 characters of the document and never past a line end, in order that a string left open does not print the rest of the file. (dk 2195)
+- … get messages of a bounded length, quoting at most 60 characters of the document and never past a line end, in order that a string left open does not print the rest of the file. For a bracket left open they name the innermost one and its place. (dk 2195, dk 2233)
 
 ## Keeping agents off the text
 
@@ -129,7 +129,8 @@ Seen in the code of `fca26b0`. None of it is a requirement.
 - Validity is clz-reader's, which reads as Clojure 1.12.8 does but for rare cases such as `٣` (readme Limitations; dk 2242). An op is refused beside `## Inf` or `a@b`, which would be edited as two forms (guide Limits; dk 2242).
 - `--check` and the hook stop at 512 levels of nesting, and so does a path; a lens write into a set deeper than that is refused (dk 2195).
 - `-i` replaces the file, so hard links part, extended attributes go, and a read-only file is replaced if its directory is writable. Two runs at once can lose an edit, since there is no lock. A run that is killed can leave a temporary file (dk 2195).
-- A byte order mark is a syntax error, and the column in a message counts bytes (dk 2195).
+- A byte order mark is a syntax error, and the column in a message counts bytes (dk 2195). Edit and Write keep a file's mark, so the hook denies what they would leave there (guide Limits; dk 2233).
+- A key such as `:1` cannot go into a `#:ns{...}` map, where it would be written `:_/1`, which Clojure does not read. Set members that Clojure's `=` takes for one are one, though a Clojure set can keep both `#t #{1M}` and `#t #{1.0M}` (guide Limits; dk 2233).
 
 ## Contradictions
 

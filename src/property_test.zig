@@ -605,7 +605,8 @@ test "property: text the hook cannot lex is the same only when each byte outside
             const same = sedn.doc.sameTokens(g.a, x, y);
             if (same != sedn.doc.sameTokens(g.a, y, x)) return g.no("the same one way and not the other", .{});
             if (!same) return;
-            try g.eq("tokens", try g.tokens(&.{x}), try g.tokens(&.{y}));
+            // ## Inf is ##Inf, in two tokens.
+            try g.eq("tokens", try closed(g, x), try closed(g, y));
             for ([_]bool{ true, false }) |strict| {
                 const a = sedn.doc.describe(g.a, x, strict) == null;
                 if (a != (sedn.doc.describe(g.a, y, strict) == null)) return g.no("the same, and only one of them parses", .{});
@@ -615,6 +616,10 @@ test "property: text the hook cannot lex is the same only when each byte outside
             const n = try gen.meaning(g.a, try repaired(g, y));
             if ((m == null) != (n == null)) return g.no("the same, and only one of them can be repaired", .{});
             if (m != null) try g.eq("meaning", m.?.text, n.?.text);
+        }
+
+        fn closed(g: *Gen, text: []const u8) ![]const u8 {
+            return mem.replaceOwned(u8, g.a, try g.tokens(&.{text}), "##\n", "##");
         }
 
         /// text with the layout before one of its tokens changed.
