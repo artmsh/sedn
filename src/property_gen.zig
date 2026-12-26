@@ -784,7 +784,15 @@ const Reading = struct {
         while (i < kids.len) : (i += if (tag == .map) 2 else 1) {
             var k = try r.of(kids[i]);
             if (ns) |x| k = try qualify(r.a, x, k);
-            if (keyed and (try seen.getOrPut(r.a, k)).found_existing and mem.findScalar(u8, k, NOTHING) == null) {
+            // The keys and members of one literal are compared with =, under a tag too.
+            const was = r.strict;
+            r.strict = false;
+            var own = if (was and keyed) try r.of(kids[i]) else k;
+            r.strict = was;
+            if (was and keyed) if (ns) |x| {
+                own = try qualify(r.a, x, own);
+            };
+            if (keyed and (try seen.getOrPut(r.a, own)).found_existing and mem.findScalar(u8, own, NOTHING) == null) {
                 const span = r.tree.node(kids[i]).span;
                 r.twice = r.src[span.start..span.end];
             }
