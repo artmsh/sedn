@@ -1098,7 +1098,7 @@ test "a first form is kept apart from a discarded one before it" {
     });
 }
 
-test "a collection with atoms that EDN divides otherwise is refused, and passed through off the path" {
+test "a collection with atoms that EDN does not have is refused, and passed through off the path" {
     try table(&.{
         .{ .p = "(conj 1)", .i = "[a@b]" },
         .{ .p = "(count)", .i = "[1'b]" },
@@ -1115,7 +1115,7 @@ test "a collection with atoms that EDN divides otherwise is refused, and passed 
         .{ .p = "(assoc-in [:b] 2)", .i = "{:u [a@b ## Inf] :b 1}", .w = "{:u [a@b ## Inf] :b 2}" },
         .{ .p = "(get-in [:u])", .i = "{:u [a@b]}", .w = "[a@b]\n" },
     });
-    try fails("(count)", "[0 1%2 3]", "divide 1%2 differently");
+    try fails("(count)", "[0 1%2 3]", "1%2 is no EDN");
     try fails("(count)", "[## Inf]", "a blank after ##");
 }
 

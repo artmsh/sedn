@@ -169,7 +169,8 @@ formats or running arbitrary Clojure over data, see [Comparison](#comparison).
 - What is valid EDN is decided by clz-reader, which reads as Clojure 1.12.8 does but for rare cases:
   a digit outside ASCII begins a symbol (`٣`), half of a surrogate pair is refused (`"\ud83d"`), what
   `#inst` and `#uuid` hold is not looked at, `#{##NaN ##NaN}` is no duplicate, a tag may begin outside
-  ASCII (`#日本 1`), and `#: a{}` is refused.
+  ASCII (`#日本 1`), `#: a{}` is refused, a comment may stand between `#:a` and its map, a carriage
+  return alone ends no comment, and a set or map under a tag tells the keys `1` and `1N` apart.
 - sedn refuses two things that `clojure.edn` takes for part of a name: a quote (`'x`) and a byte order
   mark.
 - An op refuses to work in a collection with a blank after `##` (`## Inf`), or with an atom that

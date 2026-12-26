@@ -763,7 +763,7 @@ pub const Engine = struct {
                 if (splits(d, k)) {
                     var last = k;
                     while (splits(d, last)) last += 1;
-                    return self.fail("EDN and Clojure divide {s} differently, so sedn cannot work in what holds it", .{try doc_mod.quote(self.a, d.src[d.starts[k]..d.ends[last]])});
+                    return self.fail("{s} is no EDN, though two forms to Clojure: sedn cannot work in what holds it", .{try doc_mod.quote(self.a, d.src[d.starts[k]..d.ends[last]])});
                 }
                 k += 1;
             },

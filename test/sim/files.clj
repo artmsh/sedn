@@ -379,7 +379,7 @@
                   (= :unsaid want) nil
                   (not= want got) (let [f (fail :hook-decision at want [got reason])] [(assoc f :name (docs/attribute {:doc (str/join "\n" texts)} f))])
                   (= :none got) nil
-                  (and (not-any? edn? afters) (not (re-find #"\(\d+:\d+: " reason))) [(fail :hook-position at "the position" reason)]
+                  (and (not-any? edn? afters) (not-any? #(re-find #"\r(?!\n)" %) afters) (not (re-find #"\(\d+:\d+: " reason))) [(fail :hook-position at "the position" reason)]
                   (and (every? edn? afters) (not (str/includes? reason "sedn -i"))) [(fail :hook-commands at "the sedn commands" reason)])
                 ;; where --check itself reads a text otherwise than clojure.edn, that is what is judged
                 checks (when (and (seq fails) texts (not broken-json)) (doall (mapcat docs/judge-verdict texts)))]
