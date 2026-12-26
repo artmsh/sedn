@@ -104,6 +104,8 @@ pub fn describe(arena: Allocator, src: []const u8, strict: bool) ?[]const u8 {
         .dialect = if (strict) .edn else .source,
         .read_cond = if (strict) .reject else .preserve,
         .read_eval = if (strict) .reject else .pass,
+        // A tag is data here, so #{#a 1 #a 1} is a duplicate, as it is to clojure.edn.
+        .tagged_data = true,
         .borrow_source = true,
     }) catch |e| return @errorName(e);
     _ = p.parseAllAst() catch |e| {

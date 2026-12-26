@@ -104,7 +104,7 @@ test "dissoc-in removes an entry and closes the gap" {
     try t("(dissoc-in [:zz])", "{:a 1}", "{:a 1}");
     try t("(dissoc-in [:a :zz])", "{:a 1}", "{:a 1}");
     try t("(dissoc-in [:a :b])", "{:a {:b 1 :c 2}}", "{:a {:c 2}}");
-    try t("(dissoc-in [1])", "[:a:b:c]", "[:a :c]");
+    try t("(dissoc-in [1])", "[\"a\"\"b\"\"c\"]", "[\"a\" \"c\"]");
 }
 
 test "dissoc-in keeps comments, except the one ending the removed line" {
