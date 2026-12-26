@@ -568,6 +568,10 @@ test "lenses: review round 4" {
     try t("(update each identity)", "[{}{}]", "[{}{}]");
     try t("(update each identity)", "#{8 10r010}", "#{8 10r010}");
     try t("(update each (put ##NaN))", "#{1 2}", "#{##NaN ##NaN}");
+    // Under a tag Clojure takes one ##NaN for another.
+    try t("(update each (put #t ##NaN))", "#{1 2}", "#{#t ##NaN}");
+    try t("(update each (put [#t [1 ##NaN]]))", "#{1 2}", "#{[#t [1 ##NaN]]}");
+    try t("(update each (put [##NaN]))", "#{1 2}", "#{[##NaN] [##NaN]}");
 }
 
 test "arithmetic refuses the numbers it cannot do exactly" {
@@ -1184,6 +1188,11 @@ test "a character outside ASCII is the character" {
     try table(&.{
         .{ .p = "(update-in [0] str \"x\")", .i = "[\\\xc3\xa9]", .w = "[\"\xc3\xa9x\"]" },
         .{ .p = "(update-in [] str)", .i = "\\\xf0\x9f\x98\x80", .w = "\"\xf0\x9f\x98\x80\"", .unread = true },
+    });
+    // Nor does text that is no character at all stop it, as long as one outside ASCII or not.
+    try table(&.{
+        .{ .p = "(conj 1)", .i = "#{\\nene}", .w = "#{\\nene 1}", .unread = true },
+        .{ .p = "(conj 1)", .i = "#{\\\xf0\x9f\x98 \\\xff\xff\xff\xff}", .w = "#{\\\xf0\x9f\x98 \\\xff\xff\xff\xff 1}", .unread = true },
     });
     // Another spelling of a key that is there is refused for it as for any other.
     try fails("(assoc-in [\\" ++ "u00e9] 2)", "{\\\xc3\xa9 1}", "reads the same as the key");

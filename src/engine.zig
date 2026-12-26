@@ -479,8 +479,9 @@ fn charOf(f: Form) ?u21 {
 /// What the literal text stands for, one of more than 16 bits too, for which Clojure has no character.
 fn charIn(text: []const u8) ?u21 {
     if (reader.parser.decodeCharacter(text)) |ch| return ch;
-    if (text.len != 5) return null;
-    return std.unicode.utf8Decode(text[1..]) catch null;
+    if (text.len < 3 or text[1] < 0x80) return null;
+    const n = std.unicode.utf8ByteSequenceLength(text[1]) catch return null;
+    return if (n == text.len - 1) std.unicode.utf8Decode(text[1..]) catch null else null;
 }
 
 fn stringBody(f: Form) ?[]const u8 {
@@ -1412,7 +1413,7 @@ pub const Engine = struct {
     /// 1N, 0x1 and 2/2 are one), a ratio reduced, a float and a decimal by
     /// value (1M and 1.0M are one), a string and a character by what they
     /// stand for, the rest by spelling.
-    fn atomKey(self: *Engine, f: Form) Error![]const u8 {
+    fn atomKey(self: *Engine, f: Form, in_tag: bool) Error![]const u8 {
         const tags = try self.tagsOf(f);
         const p = reader.parser;
         const text = if (bareToken(f)) |t| switch (t.tag) {
@@ -1425,7 +1426,9 @@ pub const Engine = struct {
             },
             .float => switch (p.decodeFloat(t.text)) {
                 .float => |v| if (std.math.isNan(v)) nan: {
-                    // ##NaN equals nothing, itself included.
+                    // ##NaN equals nothing, itself included, but under a tag Clojure compares with
+                    // equals, to which it is one value.
+                    if (in_tag or tags.len > 0) break :nan "nan";
                     self.nans += 1;
                     break :nan try std.fmt.allocPrint(self.a, "nan{d}", .{self.nans});
                 } else try std.fmt.allocPrint(self.a, "f{d}", .{if (v == 0) 0 else v}),
@@ -1461,9 +1464,13 @@ pub const Engine = struct {
     /// for a form nested deeper than any the reader takes, which equals none
     /// that it does. O(the form, and a sort per collection).
     fn valueKey(self: *Engine, f: Form, depth: usize) Error!?[]const u8 {
+        return self.keyOf(f, depth, false);
+    }
+
+    fn keyOf(self: *Engine, f: Form, depth: usize, under_tag: bool) Error!?[]const u8 {
         if (depth > MAX_DEPTH) return null;
         const kind = kindOf(f);
-        if (kind == .atom) return try self.atomKey(f);
+        if (kind == .atom) return try self.atomKey(f, under_tag);
         const ns = nsOf(f);
         var tags = try self.tagsOf(f);
         if (ns) |n| {
@@ -1471,15 +1478,16 @@ pub const Engine = struct {
             const pre = try self.cat(&.{ "#:", n, "\x00" });
             if (mem.find(u8, tags, pre)) |k| tags = try self.cat(&.{ tags[0..k], tags[k + pre.len ..] });
         }
+        const in_tag = under_tag or tags.len > 0;
         var parts: std.ArrayList([]const u8) = .empty;
         var it = Kids.of(self, f).?;
         while (try it.next()) |x| {
             if (kind == .map) {
-                const k = (try self.valueKey(try self.qualified(ns, x), depth + 1)) orelse return null;
+                const k = (try self.keyOf(try self.qualified(ns, x), depth + 1, in_tag)) orelse return null;
                 // An odd map is not this op's to report.
-                const v = if (try it.next()) |v| (try self.valueKey(v, depth + 1)) orelse return null else "";
+                const v = if (try it.next()) |v| (try self.keyOf(v, depth + 1, in_tag)) orelse return null else "";
                 try parts.append(self.a, try std.fmt.allocPrint(self.a, "{d}:{s}{s}", .{ k.len, k, v }));
-            } else try parts.append(self.a, (try self.valueKey(x, depth + 1)) orelse return null);
+            } else try parts.append(self.a, (try self.keyOf(x, depth + 1, in_tag)) orelse return null);
         }
         if (kind == .map or kind == .set) {
             mem.sort([]const u8, parts.items, {}, textLess);
